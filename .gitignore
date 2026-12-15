@@ -1,0 +1,12 @@
+# data, weights, results and environments stay local (data: private HF dataset hk239/3dqa)
+data/
+model/
+results/
+.venv*/
+.uv-cache/
+.hf_stage/
+.env
+*.log
+*.jsonl
+__pycache__/
+*.pyc

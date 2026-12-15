@@ -1,0 +1,1755 @@
+diff --git a/llava/model/language_model/llava_qwen.py b/llava/model/language_model/llava_qwen.py
+index c194747..192ba69 100755
+--- a/llava/model/language_model/llava_qwen.py
++++ b/llava/model/language_model/llava_qwen.py
+@@ -14,6 +14,7 @@
+ 
+ 
+ from typing import List, Optional, Tuple, Union, Dict
++import math
+ import torch
+ import torch.nn as nn
+ from torch.nn import CrossEntropyLoss
+@@ -25,8 +26,10 @@
+ from transformers.generation.utils import GenerateOutput
+ 
+ # from ...constants import IGNORE_INDEX, IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
++from llava.constants import IMAGE_TOKEN_INDEX
+ from llava.model.llava_arch import LlavaMetaModel, LlavaMetaForCausalLM
+ from transformers import Qwen2Config, Qwen2Model, Qwen2ForCausalLM
++from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb, repeat_kv
+ 
+ # from .qwen.modeling_qwen import QWenLMHeadModel, QWenModel
+ # from .qwen.configuration_qwen import QWenConfig
+@@ -43,23 +46,125 @@ def __init__(self, config: Qwen2Config):
+         super(LlavaQwenModel, self).__init__(config)
+ 
+ 
++def _make_key_bias_hook(owner):
++    """
++    [CorrMerge] Forward pre-hook for Qwen2 attention layers.
++
++    Adds `owner._cover_key_bias` (log of merged-component size, 0 for text) to
++    every key column of the additive attention mask so that a merged token
++    attracts attention proportional to how many original tokens it stands for:
++        softmax(q.k + log s) == s * exp(q.k) / Z
++    Works with the "sdpa" and "eager" implementations, which take a float
++    4D mask. flash_attention_2 takes no float bias, so the hook is a no-op there.
++    """
++
++    def hook(module, args, kwargs):
++        key_bias = getattr(owner, "_cover_key_bias", None)
++        if key_bias is None or "Flash" in type(module).__name__:
++            return None
++        hidden_states = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
++        attention_mask = kwargs.get("attention_mask", None)
++        past_key_value = kwargs.get("past_key_value", None)
++        bsz, q_len, _ = hidden_states.shape
++        kv_len = q_len
++        if past_key_value is not None:
++            kv_len += past_key_value.get_usable_length(q_len, module.layer_idx)
++        dtype, device = hidden_states.dtype, hidden_states.device
++
++        # the same bias is needed by every layer of one forward pass -> build once
++        cache = getattr(owner, "_cover_mask_cache", None)
++        if cache is not None and cache[0] is key_bias and cache[1] == (q_len, kv_len, attention_mask is None):
++            kb = cache[2]
++        else:
++            kb = torch.zeros(bsz, 1, 1, kv_len, dtype=dtype, device=device)
++            n = min(key_bias.shape[1], kv_len)
++            kb[:, 0, 0, :n] = key_bias[:, :n].to(dtype=dtype, device=device)
++            if attention_mask is None and q_len > 1:
++                causal = torch.full((q_len, kv_len), torch.finfo(dtype).min, dtype=dtype, device=device)
++                causal = torch.triu(causal, diagonal=kv_len - q_len + 1)
++                kb = (causal[None, None] + kb).contiguous()
++            owner._cover_mask_cache = (key_bias, (q_len, kv_len, attention_mask is None), kb)
++
++        if attention_mask is None:
++            attention_mask = kb.expand(bsz, 1, q_len, kv_len)
++        else:
++            attention_mask = attention_mask + kb
++        kwargs["attention_mask"] = attention_mask
++        return args, kwargs
++
++    return hook
++
++
++class _ProbeDone(Exception):
++    """Raised inside the probe pass once the last requested layer was read."""
++
++
++def _make_probe_hook(module_layer_idx, query_idx, acc, is_last):
++    """
++    [QSel] Forward pre-hook on one Qwen2 attention layer.  Recomputes q/k
++    (with RoPE) from the layer input and accumulates into `acc[n]` the
++    attention that the query rows `query_idx` pay to every key position,
++    averaged over heads and query rows.
++    """
++
++    def hook(module, args, kwargs):
++        h = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
++        position_ids = kwargs.get("position_ids", None)
++        bsz, n, _ = h.shape
++        if position_ids is None:
++            position_ids = torch.arange(n, device=h.device)[None]
++        q = module.q_proj(h).view(bsz, n, module.num_heads, module.head_dim).transpose(1, 2)
++        k = module.k_proj(h).view(bsz, n, module.num_key_value_heads, module.head_dim).transpose(1, 2)
++        cos, sin = module.rotary_emb(k, seq_len=n)
++        q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
++        k = repeat_kv(k, module.num_key_value_groups)
++        qq = q[:, :, query_idx].float()                                     # (B,H,Q,d)
++        att = torch.matmul(qq, k.float().transpose(-1, -2)) / math.sqrt(module.head_dim)  # (B,H,Q,n)
++        key_pos = torch.arange(n, device=h.device)
++        causal = key_pos[None, :] > query_idx[:, None]                      # (Q,n)
++        att = att.masked_fill(causal[None, None], float("-inf")).softmax(-1)
++        acc.add_(att.mean(dim=(1, 2))[0])
++        if is_last:
++            raise _ProbeDone()
++
++    return hook
++
++
+ class LlavaQwenForCausalLM(Qwen2ForCausalLM, LlavaMetaForCausalLM):
+     config_class = LlavaQwenConfig
+ 
+-    def __init__(self, config):
+-        # super(Qwen2ForCausalLM, self).__init__(config)
++    def __init__(self, config, visual_token_num=None, voxel_ratio=0.4, token_method="cover"):
+         Qwen2ForCausalLM.__init__(self, config)
+         config.model_type = "llava_qwen"
+         config.rope_scaling = None
+ 
+         self.model = LlavaQwenModel(config)
+         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
++
++        # [CoVeR]
++        self.visual_token_num = visual_token_num
++        self.voxel_ratio = voxel_ratio
++
++        # [CorrMerge] "cover" = CoVeR voxel/FPS pruning, "merge" = correspondence merging
++        self.token_method = token_method
++        self._cover_key_bias = None
++        self._cover_mask_cache = None
++        self._last_num_visual_tokens = None
++        for layer in self.model.layers:
++            layer.self_attn.register_forward_pre_hook(_make_key_bias_hook(self), with_kwargs=True)
++
+         # Initialize weights and apply final processing
+         self.post_init()
+ 
+     def get_model(self):
+         return self.model
+ 
++    def get_visual_token_num(self):
++        return self.visual_token_num
++
++    def get_voxel_ratio(self):
++        return self.voxel_ratio
++
+     def forward(
+         self,
+         input_ids: torch.LongTensor = None,
+@@ -120,6 +225,9 @@ def generate(
+         images: Optional[torch.Tensor] = None,
+         image_sizes: Optional[torch.Tensor] = None,
+         modalities: Optional[List[str]] = ["image"],
++        depths: Optional[torch.Tensor] = None,
++        poses: Optional[torch.Tensor] = None,
++        intrinsic: Optional[torch.Tensor] = None,
+         **kwargs,
+     ) -> Union[GenerateOutput, torch.LongTensor]:
+         position_ids = kwargs.pop("position_ids", None)
+@@ -127,12 +235,219 @@ def generate(
+         if "inputs_embeds" in kwargs:
+             raise NotImplementedError("`inputs_embeds` is not supported")
+ 
++        # [CorrMerge] no stale bias from a previous sample
++        self._cover_key_bias = None
++        self._cover_mask_cache = None
++        # [QSel] pass 1: full-token probe -> per-token question attention; pass 2 reuses vision features
++        self._qsel_scores = None
++        self._reuse_vt = False
++        needs_probe = getattr(self, "token_method", "cover") == "qsel" or (
++            getattr(self, "token_method", "cover") == "scover" and getattr(self, "sal_type", "vattn") == "qattn")
++        if images is not None and needs_probe:
++            self._qsel_scores = self._qsel_probe(inputs, position_ids, attention_mask, images, modalities, image_sizes, depths, poses, intrinsic)
++            self._reuse_vt = True
++        if images is not None and getattr(self, "token_method", "cover") == "sketch":
++            self._sketch_select(inputs, images, modalities, image_sizes, depths, poses, intrinsic)
++
+         if images is not None:
+-            (inputs, position_ids, attention_mask, _, inputs_embeds, _) = self.prepare_inputs_labels_for_multimodal(inputs, position_ids, attention_mask, None, None, images, modalities, image_sizes=image_sizes)
++            (
++                inputs,
++                position_ids,
++                attention_mask,
++                _,
++                inputs_embeds,
++                _,
++                visual_token_num,
++            ) = self.prepare_inputs_labels_for_multimodal(
++                inputs,
++                position_ids,
++                attention_mask,
++                None,
++                None,
++                images,
++                modalities,
++                image_sizes=image_sizes,
++                depths=depths,
++                cam2world=poses,
++                intrinsic=intrinsic,
++            )
+         else:
+             inputs_embeds = self.get_model().embed_tokens(inputs)
++            visual_token_num = 0
++
++        out = super().generate(position_ids=position_ids, attention_mask=attention_mask, inputs_embeds=inputs_embeds, **kwargs)
++        self._reuse_vt = False
++        return out, visual_token_num
++
++    @torch.no_grad()
++    def _qsel_probe(self, inputs, position_ids, attention_mask, images, modalities, image_sizes, depths, poses, intrinsic):
++        """
++        [QSel] Build the full-token sequence, run the LLM up to the deepest
++        requested layer and return, per global visual token, the attention
++        it receives from the question (qsel_query="question": every text token
++        after the last image; "last": only the final prompt token), averaged
++        over heads and over the layers in `qsel_layers`.
++        """
++        layers = list(getattr(self, "qsel_layers", None) or [2])
++        _, pos_ids, attn_mask, _, inputs_embeds, _, _ = self.prepare_inputs_labels_for_multimodal(
++            inputs, position_ids, attention_mask, None, None, images, modalities,
++            image_sizes=image_sizes, depths=depths, cam2world=poses, intrinsic=intrinsic,
++        )
++        pos_map = self._last_visual_pos_map
++        if pos_map is None:
++            raise RuntimeError("qsel probe: visual position map unavailable for this input layout")
++        pos_map = pos_map[0]
++        L = pos_map.shape[0]
++        is_vis = pos_map >= 0
++        last_vis = int(torch.where(is_vis)[0].max())
++        if getattr(self, "qsel_query", "question") == "last":
++            query_idx = torch.tensor([L - 1], device=pos_map.device)
++        else:
++            query_idx = torch.arange(last_vis + 1, L, device=pos_map.device)
++
++        acc = torch.zeros(L, dtype=torch.float32, device=inputs_embeds.device)
++        handles = []
++        deepest = max(layers)
++        for li in layers:
++            handles.append(self.model.layers[li].self_attn.register_forward_pre_hook(
++                _make_probe_hook(li, query_idx, acc, is_last=(li == deepest)), with_kwargs=True))
++        try:
++            self.model(inputs_embeds=inputs_embeds, attention_mask=attn_mask, position_ids=pos_ids, use_cache=False)
++        except _ProbeDone:
++            pass
++        finally:
++            for hd in handles:
++                hd.remove()
++
++        n_vis_total = int(self._last_index_masks.numel())
++        scores = torch.zeros(n_vis_total, dtype=torch.float32, device=acc.device)
++        scores[pos_map[is_vis]] = acc[is_vis] / len(layers)
++        self._qsel_probe_info = {"seq_len": L, "n_query": int(query_idx.numel()), "layers": layers,
++                                 "vis_mass": float(acc[is_vis].sum() / len(layers))}
++        return scores
++
++    def _sketch_question_positions(self, input_ids):
++        """Indices, in the unexpanded prompt, of the question-content tokens."""
++        ids = input_ids[0].tolist()
++        last = max(i for i, t in enumerate(ids) if t == IMAGE_TOKEN_INDEX)
++        suffix = ids[last + 1:]
++        question = " ".join(getattr(self, "sketch_question", "").split())
++        tokenizer = getattr(self, "sketch_tokenizer", None)
++        if not question or tokenizer is None:
++            raise RuntimeError("sketch needs sketch_question and sketch_tokenizer so the probe reads the question, not the chat suffix")
++
++        def norm(text):
++            return " ".join(text.split())
++
++        end = None
++        for k in range(1, len(suffix) + 1):
++            cur = norm(tokenizer.decode(suffix[:k]))
++            prev = norm(tokenizer.decode(suffix[:k - 1])) if k > 1 else ""
++            if cur.startswith(question):
++                end = k - 1 if prev.startswith(question) else k
++                break
++        if not end:
++            raise RuntimeError("sketch could not locate the question tokens after the last image")
++        self._sketch_question_text = tokenizer.decode(suffix[:end])
++        return list(range(last + 1, last + 1 + end))
++
++    def _sketch_expand(self, input_ids, q_positions, per_view):
++        """Map unexpanded token indices to positions in the multimodal sequence."""
++        ids = input_ids[0].tolist()
++        wanted = set(q_positions)
++        add_newline = "unpad" in getattr(self.config, "mm_patch_merge_type", "flat")
++        out, exp, view = [], 0, 0
++        for i, tid in enumerate(ids):
++            if tid == IMAGE_TOKEN_INDEX:
++                exp += int(per_view[view]) + (1 if add_newline else 0)
++                view += 1
++            else:
++                if i in wanted:
++                    out.append(exp)
++                exp += 1
++        return out, exp
++
++    @torch.no_grad()
++    def _sketch_select(self, inputs, images, modalities, image_sizes, depths, poses, intrinsic):
++        """
++        Probe the CoVeR sketch (M anchors), turn that attention into group
++        weights, then greedily fill the budget. The answer pass reuses the
++        vision features. Scene geometry is reused across questions when
++        sketch_scene_key stays the same.
++        """
++        import time
++        images_cat = torch.cat([im.unsqueeze(0) if im.ndim == 3 else im for im in images], 0)
++        key = getattr(self, "sketch_scene_key", None)
++        sig = None if key is None else (key, int(getattr(self, "sketch_M", 384)),
++                                         float(getattr(self, "sketch_eta", 0.5)), int(getattr(self, "sketch_r", 4)),
++                                         float(getattr(self, "sketch_alpha", 0.5)), float(getattr(self, "sketch_sigma_min", 0.02)),
++                                         tuple(images_cat.shape))
++        cache = getattr(self, "_sketch_cache", None)
++        torch.cuda.synchronize()
++        t0 = time.perf_counter()
++        if cache is not None and sig is not None and cache["sig"] == sig:
++            scene = cache["scene"]
++            self._vt_cache = (tuple(images_cat.shape), scene["vt"])
++            prep = 0.0
++        else:
++            scene = self.sketch_prepare(intrinsic, images_cat, 14, depths, poses)
++            self._sketch_cache = {"sig": sig, "scene": scene}
++            torch.cuda.synchronize()
++            prep = time.perf_counter() - t0
++        self._reuse_vt = True
++
++        B, N = scene["vt"].shape[0], scene["vt"].shape[1]
++        anchor_mask = torch.zeros(B * N, dtype=torch.bool, device=scene["anchor_global"].device)
++        anchor_mask[scene["anchor_global"]] = True
++        self._sketch_mask = anchor_mask.view(B, N)
++
++        q_pos = self._sketch_question_positions(inputs)
++        per_view = self._sketch_mask.sum(1).tolist()
++        q_exp, exp_len = self._sketch_expand(inputs, q_pos, per_view)
++
++        layer = int(getattr(self, "sketch_layer", 20))
++        query_idx = torch.tensor(q_exp, device=scene["vt"].device)
++        # one forward up to `layer`; the hook records question->position attention
++        self._sketch_probe_acc = None
++        _, pos_ids, attn_mask, _, inputs_embeds, _, _ = self.prepare_inputs_labels_for_multimodal(
++            inputs, None, None, None, None, images, modalities,
++            image_sizes=image_sizes, depths=depths, cam2world=poses, intrinsic=intrinsic,
++        )
++        pos_map = self._last_visual_pos_map[0]
++        if pos_map.shape[0] != exp_len:
++            raise RuntimeError(f"sketch sequence length {pos_map.shape[0]} != expanded prompt {exp_len}")
++        acc = torch.zeros(pos_map.shape[0], dtype=torch.float32, device=inputs_embeds.device)
++        hook = self.model.layers[layer].self_attn.register_forward_pre_hook(
++            _make_probe_hook(layer, query_idx, acc, is_last=True), with_kwargs=True)
++        try:
++            self.model(inputs_embeds=inputs_embeds, attention_mask=attn_mask, position_ids=pos_ids, use_cache=False)
++        except _ProbeDone:
++            pass
++        finally:
++            hook.remove()
++
++        is_vis = pos_map >= 0
++        attn = torch.zeros(B * N, dtype=torch.float32, device=acc.device)
++        attn[pos_map[is_vis]] = acc[is_vis]
++        a = attn[scene["anchor_global"]]
++        eps = float(getattr(self, "sketch_epsilon", 0.1))
++        p = a / a.sum().clamp_min(1e-12)
++        weights = (1.0 - eps) * p + eps / p.numel()
++
++        torch.cuda.synchronize()
++        t1 = time.perf_counter()
++        K = int(self.get_visual_token_num())
++        chosen = self.sketch_refine(scene, weights, K)
++        torch.cuda.synchronize()
++        select = time.perf_counter() - t1
+ 
+-        return super().generate(position_ids=position_ids, attention_mask=attention_mask, inputs_embeds=inputs_embeds, **kwargs)
++        keep = torch.zeros(B * N, dtype=torch.bool, device=chosen.device)
++        keep[chosen] = True
++        self._sketch_mask = keep.view(B, N)
++        self._reuse_vt = True
++        self._sketch_timing = {"prep": prep, "select": select, "M": int(scene["anchor_global"].numel()),
++                               "n_query": len(q_exp), "question": getattr(self, "_sketch_question_text", "")}
++        self._sketch_weights = weights.detach()
+ 
+     def prepare_inputs_for_generation(self, input_ids, past_key_values=None, inputs_embeds=None, **kwargs):
+         images = kwargs.pop("images", None)
+diff --git a/llava/model/llava_arch.py b/llava/model/llava_arch.py
+index ea98ae8..0350152 100755
+--- a/llava/model/llava_arch.py
++++ b/llava/model/llava_arch.py
+@@ -11,15 +11,19 @@
+ #    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ #    See the License for the specific language governing permissions and
+ #    limitations under the License.
+-
+-
++import os
+ from abc import ABC, abstractmethod
++from datetime import datetime
+ 
+ import math
+ import re
+ import time
++
++import numpy as np
+ import torch
+ import torch.nn as nn
++from transformers.utils.fx import torch_nn_conv1d
++
+ from .multimodal_encoder.builder import build_vision_tower
+ from .multimodal_resampler.builder import build_vision_resampler
+ from .multimodal_projector.builder import build_vision_projector
+@@ -30,6 +34,9 @@
+ from llava.utils import rank0_print, rank_print
+ import random
+ 
++import math
++import numpy as np
++import torch.nn.functional as F
+ 
+ class LlavaMetaModel:
+ 
+@@ -93,7 +100,7 @@ def initialize_vision_modules(self, model_args, fsdp=None):
+         self.config.mm_vision_select_feature = mm_vision_select_feature
+         self.config.mm_patch_merge_type = mm_patch_merge_type
+ 
+-        
++
+         if not hasattr(self.config, 'add_faster_video'):
+             if model_args.add_faster_video:
+                 embed_std = 1 / torch.sqrt(torch.tensor(self.config.hidden_size, dtype=self.dtype))
+@@ -189,12 +196,7 @@ def get_2dPool(self, image_feature, stride=2):
+         image_feature = image_feature.view(num_frames, -1, num_dim)
+         return image_feature
+ 
+-    def encode_images(self, images):
+-        image_features = self.get_model().get_vision_tower()(images)
+-        # image_features = self.get_model().vision_resampler(image_features, images=images)
+-        image_features = self.get_model().mm_projector(image_features)
+-        return image_features
+-    
++
+     def encode_multimodals(self, videos_or_images, video_idx_in_batch, split_sizes=None):
+         videos_or_images_features = self.get_model().get_vision_tower()(videos_or_images)
+         per_videos_or_images_features = torch.split(videos_or_images_features, split_sizes, dim=0)  # tuple, (dim_1, 576, 4096)
+@@ -203,7 +205,7 @@ def encode_multimodals(self, videos_or_images, video_idx_in_batch, split_sizes=N
+         cur_mm_spatial_pool_stride = self.config.mm_spatial_pool_stride
+ 
+         for idx, feat in enumerate(per_videos_or_images_features):
+-            
++
+             feat = self.get_model().mm_projector(feat)
+             faster_video_feature = 0
+             slower_img_feat = 0
+@@ -248,7 +250,753 @@ def add_token_per_frame(self, image_feature):
+         image_feature = image_feature.permute(1, 2, 0).contiguous()
+         return image_feature
+ 
+-    def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attention_mask, past_key_values, labels, images, modalities=["image"], image_sizes=None):
++    def compute_projection(self, intrinsic, depth, camera_to_world):
++
++        device = depth.device
++        H, W = depth.shape
++        fx, fy = intrinsic[0][0], intrinsic[1][1]
++        cx, cy = intrinsic[0][2], intrinsic[1][2]
++
++        # pixel grid (u,v)
++        u = torch.arange(W, device=device)
++        v = torch.arange(H, device=device)
++        uu, vv = torch.meshgrid(u, v, indexing='xy')
++
++        z = depth
++
++        # camera coordinates back projection
++        X = (uu - cx) / fx * z
++        Y = (vv - cy) / fy * z
++        Z = z
++
++        cam_xyz = torch.stack([X, Y, Z, torch.ones_like(Z)], dim=-1)  # (H,W,4)
++        cam_xyz = cam_xyz.view(-1, 4).T  # (4, H*W)
++
++        world = camera_to_world @ cam_xyz  # (4, H*W)
++        world = world[:3].T.view(H, W, 3)  # (H,W,3)
++
++        return world
++
++    def patch_word(self, intrinsic,patchsize, depth, camera2world):
++        world = self.compute_projection(intrinsic, depth, camera2world)
++        H, W = depth.shape
++        Hc = (H // patchsize) * patchsize
++        Wc = (W // patchsize) * patchsize
++        world = world[:Hc, :Wc]
++        hp = Hc // patchsize
++        wp = Wc // patchsize
++        world = world.view(hp, patchsize, wp, patchsize, 3)
++        num = patchsize * patchsize
++        patch_mean = world.sum(dim=(1, 3)) / num
++        patch_mean = patch_mean.view(-1,3)
++        return patch_mean
++
++    def patch_xyz(self, intrinsic, patchsize, depths, camera2world):
++        B = len(depths)
++        patchs = []
++        for b in range(B):
++            xyz = self.patch_word(intrinsic,patchsize, depths[b], camera2world[b])
++            patchs.append(xyz)
++        return torch.stack(patchs, dim=0).to(depths[0].device)
++
++    # [CoVeR]
++    @staticmethod
++    def voxel_skeletons(valid_xyz, voxel_size):
++        """
++        Pick one skeleton token per occupied voxel: the token nearest
++        to the voxel's leave-one-out centroid (an approximate medoid).
++
++        Returns:
++            skeleton_idx : (G,) token indices, one per occupied voxel
++            voxel_labels : (M,) which voxel each valid token belongs to
++            voxel_cnt    : (G,) tokens per voxel
++        """
++        device = valid_xyz.device
++        M = valid_xyz.shape[0]
++
++        # 1. Voxelize
++        voxel_ids = torch.floor(valid_xyz / voxel_size).long()
++        unique_vox, voxel_labels = torch.unique(voxel_ids, dim=0, return_inverse=True)
++        G = unique_vox.shape[0]
++
++        # 2. Per-voxel count
++        voxel_cnt = torch.bincount(voxel_labels, minlength=G).float()
++
++        # 3. Per-token score: distance to voxel's leave-one-out centroid
++        xyz_sum = torch.zeros(G, 3, device=device)
++        xyz_sum.scatter_add_(0, voxel_labels[:, None].expand(-1, 3), valid_xyz)
++
++        sum_per_tok = xyz_sum[voxel_labels]
++        cnt_per_tok = voxel_cnt[voxel_labels].clamp(min=2)
++        mean_others = (sum_per_tok - valid_xyz) / (cnt_per_tok - 1).unsqueeze(-1)
++        scores = (valid_xyz - mean_others).norm(dim=-1)
++
++        # 4. Segment-argmin of scores → skeleton per voxel
++        voxel_ext = torch.full((G,), float("inf"), device=device)
++        voxel_ext.scatter_reduce_(0, voxel_labels, scores, reduce="amin", include_self=True)
++        is_skel = scores == voxel_ext[voxel_labels]
++
++        # 5. Tie-break: lowest token index wins
++        first_hit = torch.full((G,), M, device=device, dtype=torch.long)
++        token_ids = torch.arange(M, device=device)
++        first_hit.scatter_reduce_(
++            0, voxel_labels,
++            torch.where(is_skel, token_ids, torch.full_like(token_ids, M)),
++            reduce="amin", include_self=True,
++        )
++        skeleton_idx = first_hit
++
++        return skeleton_idx, voxel_labels, voxel_cnt.long()
++
++    def voxel_fps_select(self, valid_xyz, K, voxel_ratio=0.4, weights=None, skel_mode="medoid"):
++        """
++        CoVeR token selection: voxel-coverage seed (Stage 1) followed by
++        iterative farthest-point-sampling expansion (Stage 2).
++
++        [SCoVeR] optional per-token `weights` (M,) in (0, 1]:
++            skel_mode="max" picks the heaviest token of each voxel instead of
++            the medoid, and the FPS picks argmax(dist_to_selected * weight), so
++            the expansion favours salient tokens over far-but-bland ones.
++            weights=None reproduces CoVeR exactly.
++        """
++        M = valid_xyz.shape[0]
++        device = valid_xyz.device
++        if M <= K:
++            return torch.arange(M, device=device)
++        n_voxel = max(1, int(K * voxel_ratio))
++
++        # Stage 1: binary search for a voxel size giving ~n_voxel occupied voxels
++        lo, hi = 0.02, 5.0
++        for _ in range(16):
++            mid = (lo + hi) / 2
++            G   = torch.unique(torch.floor(valid_xyz / mid).long(), dim=0).shape[0]
++            if   G > n_voxel * 1.05: lo = mid
++            elif G < n_voxel * 0.95: hi = mid
++            else: break
++        voxel_size = mid
++        self._last_voxel_size = voxel_size  # [VMerge] reused as the merge radius unit
++
++        skel_idx, voxel_labels, vox_cnt = self.voxel_skeletons(valid_xyz, voxel_size)
++        G = skel_idx.shape[0]
++        if weights is not None and skel_mode == "max":
++            # [SCoVeR] representative = heaviest token of the voxel (first index on ties)
++            vox_max = torch.full((G,), float("-inf"), device=device)
++            vox_max.scatter_reduce_(0, voxel_labels, weights, reduce="amax", include_self=True)
++            is_top = weights == vox_max[voxel_labels]
++            token_ids = torch.arange(M, device=device)
++            first_hit = torch.full((G,), M, device=device, dtype=torch.long)
++            first_hit.scatter_reduce_(0, voxel_labels, torch.where(is_top, token_ids, torch.full_like(token_ids, M)),
++                                      reduce="amin", include_self=True)
++            skel_idx = first_hit
++
++        # just for safe, not happend in normal setting
++        n_fps = K - G
++        if n_fps <= 0:
++            if G == K: return skel_idx
++            return skel_idx[vox_cnt.argsort(descending=True)[:K]]
++
++        # Stage 2: iterative FPS seeded by the voxel skeletons
++        # Distance from every token to its nearest seed (Stage-1 anchor)
++        D = torch.cdist(valid_xyz[skel_idx], valid_xyz, p=2).pow(2)  # (G, M)
++        min_dist = D.min(dim=0).values                                       # (M,)
++        min_dist[skel_idx] = -1.0  # exclude seeds from selection
++
++        # Re-update min-distance after each pick 
++        fps_selected = torch.empty(n_fps, dtype=torch.long, device=device)
++        for i in range(n_fps):
++            if weights is None:
++                far = min_dist.argmax()
++            else:
++                far = (min_dist.clamp_min(0).sqrt() * weights).masked_fill(min_dist < 0, -1.0).argmax()
++            fps_selected[i] = far
++            d = ((valid_xyz - valid_xyz[far]) ** 2).sum(-1)
++            min_dist = torch.minimum(min_dist, d)
++            min_dist[far] = -1.0
++
++        return torch.cat([skel_idx, fps_selected])
++
++    def _encode_views(self, images, need_attn=False):
++        """
++        Vision tower on the stacked views, reused across the two passes of `qsel`.
++        With need_attn=True also stores, in self._vt_attn_recv (V, N), how much
++        attention each patch receives in the last used SigLIP layer (mean over
++        heads and query patches) -- the "dominant token" score of VisionZip.
++        """
++        # Reuse is limited to the two passes of ONE generate() call (self._reuse_vt is set
++        # by generate for pass 2 and cleared afterwards); nothing is kept across questions.
++        cache = getattr(self, "_vt_cache", None)
++        if getattr(self, "_reuse_vt", False) and cache is not None and cache[0] == tuple(images.shape) \
++                and (not need_attn or getattr(self, "_vt_attn_recv", None) is not None):
++            return cache[1]
++        tower = self.get_model().get_vision_tower()
++        if need_attn:
++            out = tower.vision_tower(images.to(device=tower.device, dtype=tower.dtype),
++                                     output_hidden_states=True, output_attentions=True)
++            feats = out.hidden_states[-1].to(images.dtype)
++            self._vt_attn_recv = out.attentions[-1].float().mean(dim=(1, 2))  # (V, N) attention received
++        else:
++            feats = tower(images)
++            self._vt_attn_recv = None
++        self._vt_cache = (tuple(images.shape), feats)
++        return feats
++
++    def qsel(self, intrinsic, images, patchsize, depths, cam2world):
++        """
++        [QSel] Question-conditioned token selection.
++
++        Pass 1 (self._qsel_scores is None): keep every token; the caller runs the
++        first few LLM layers and records how much the question attends to each
++        visual token.  Pass 2: keep the budget K ranked by that attention,
++        optionally seeded with a CoVeR coverage subset (qsel_cov_ratio) and
++        optionally with the budget split evenly across views (qsel_alloc).
++        Black padding patches never compete for the budget.
++        """
++        image_features = self._encode_views(images)
++        B, N, C = image_features.shape
++        device = image_features.device
++        total = B * N
++        K = self.get_visual_token_num()
++        scores = getattr(self, "_qsel_scores", None)
++
++        flat_mask = torch.zeros(total, dtype=torch.bool, device=device)
++        if scores is None or K is None or K >= total:
++            flat_mask[:] = True  # probe pass: the LLM sees everything
++        else:
++            scores = scores.to(device=device, dtype=torch.float32).clone()
++            h = w = int(math.sqrt(N))
++            # padding patches: constant pixels inside the patch
++            pix = images[:, :, :h * patchsize, :w * patchsize].float().reshape(B, images.shape[1], h, patchsize, w, patchsize)
++            is_pad = (pix.amax(dim=(1, 3, 5)) - pix.amin(dim=(1, 3, 5)) < 1e-6).reshape(total)
++            if not getattr(self, "qsel_keep_pad", False):
++                scores[is_pad] = float("-inf")
++
++            cov_ratio = float(getattr(self, "qsel_cov_ratio", 0.0))
++            if cov_ratio > 0:
++                # CoVeR coverage seed on the non-pad tokens
++                K_cov = max(1, int(round(K * cov_ratio)))
++                all_xyz = self.patch_xyz(intrinsic, patchsize, depths, cam2world).to(device).reshape(-1, 3)
++                valid_mask = torch.isfinite(all_xyz).all(dim=-1) & (all_xyz.abs().sum(dim=-1) > 1e-6) & ~is_pad
++                valid_indices = torch.where(valid_mask)[0]
++                if valid_indices.numel() <= K_cov:
++                    cov_idx = valid_indices
++                else:
++                    cov_idx = valid_indices[self.voxel_fps_select(all_xyz[valid_indices], K_cov, voxel_ratio=self.get_voxel_ratio())]
++                flat_mask[cov_idx] = True
++                scores[cov_idx] = float("-inf")
++
++            K_rem = K - int(flat_mask.sum())
++            alloc = getattr(self, "qsel_alloc", "global")
++            if alloc == "viewnorm":
++                # remove the positional (recency / sink) bias between views: each view's
++                # scores are divided by that view's total mass, then ranked globally
++                sv = scores.view(B, N)
++                finite = torch.isfinite(sv)
++                mass = torch.where(finite, sv, torch.zeros_like(sv)).sum(1, keepdim=True).clamp_min(1e-12)
++                scores = torch.where(finite, sv / mass, sv).reshape(-1)
++            if K_rem > 0:
++                if alloc == "uniform":
++                    per_view = scores.view(B, N)
++                    budget = torch.full((B,), K_rem // B, device=device, dtype=torch.long)
++                    budget[: K_rem - int(budget.sum())] += 1
++                    for v in range(B):
++                        kv = min(int(budget[v]), int(torch.isfinite(per_view[v]).sum()))
++                        if kv > 0:
++                            flat_mask[v * N + per_view[v].topk(kv).indices] = True
++                else:
++                    kv = min(K_rem, int(torch.isfinite(scores).sum()))
++                    flat_mask[scores.topk(kv).indices] = True
++
++        index_masks = flat_mask.view(B, N)
++        image_features = self.get_model().mm_projector(image_features)
++        self._last_index_masks = index_masks
++        self._last_num_visual_tokens = None
++        return image_features, index_masks
++
++    def token_salience(self, image_features, images, patchsize, sal_type):
++        """
++        [SCoVeR] Per-token salience in (0, 1] (rank-normalised over the scene).
++            vattn    : attention received inside the SigLIP tower (VisionZip "dominant" score)
++            distinct : 1 - max cosine to the 4 in-view neighbours (flat surfaces -> ~0)
++            qattn    : question->token attention from the qsel probe (per-view normalised)
++            none     : all ones (reproduces CoVeR up to the padding rule)
++        Also returns the padding mask (constant black patches).
++        """
++        B, N, C = image_features.shape
++        device = image_features.device
++        total = B * N
++        h = w = int(math.sqrt(N))
++        pix = images[:, :, :h * patchsize, :w * patchsize].float().reshape(B, images.shape[1], h, patchsize, w, patchsize)
++        is_pad = (pix.amax(dim=(1, 3, 5)) - pix.amin(dim=(1, 3, 5)) < 1e-6).reshape(total)
++
++        if sal_type == "vattn":
++            raw = self._vt_attn_recv.reshape(-1).to(device)
++        elif sal_type == "distinct":
++            f = F.normalize(image_features.float(), dim=-1).view(B, h, w, C)
++            best = torch.full((B, h, w), -1.0, device=device)
++            best[:, :, :-1] = torch.maximum(best[:, :, :-1], (f[:, :, :-1] * f[:, :, 1:]).sum(-1))
++            best[:, :, 1:] = torch.maximum(best[:, :, 1:], (f[:, :, 1:] * f[:, :, :-1]).sum(-1))
++            best[:, :-1] = torch.maximum(best[:, :-1], (f[:, :-1] * f[:, 1:]).sum(-1))
++            best[:, 1:] = torch.maximum(best[:, 1:], (f[:, 1:] * f[:, :-1]).sum(-1))
++            raw = (1.0 - best).reshape(-1)
++        elif sal_type == "qattn":
++            sc = getattr(self, "_qsel_scores", None)
++            if sc is None:
++                raise RuntimeError("scover/qattn needs the probe scores (run through generate)")
++            sv = sc.to(device).view(B, N).clone()
++            sv[is_pad.view(B, N)] = 0
++            raw = (sv / sv.sum(1, keepdim=True).clamp_min(1e-12)).reshape(-1)
++        else:
++            raw = torch.ones(total, device=device)
++
++        # rank-normalise over non-pad tokens -> (0, 1]
++        raw = raw.float().clone()
++        raw[is_pad] = float("-inf")
++        order = raw.argsort()
++        ranks = torch.empty_like(order)
++        ranks[order] = torch.arange(total, device=device)
++        n_pad = int(is_pad.sum())
++        sal = ((ranks - n_pad).clamp_min(0).float() + 1.0) / max(1, total - n_pad)
++        sal[is_pad] = 0.0
++        return sal, is_pad
++
++    def scover(self, intrinsic, images, patchsize, depths, cam2world):
++        """
++        [SCoVeR] Salience-weighted CoVeR.  Same voxel-skeleton + FPS machinery,
++        but (i) black padding is excluded, (ii) only the top `sal_pool` fraction
++        of tokens by salience is eligible, (iii) each voxel is represented by its
++        most salient token, and (iv) the FPS maximises distance x salience^gamma.
++        """
++        sal_type = getattr(self, "sal_type", "vattn")
++        image_features = self._encode_views(images, need_attn=(sal_type == "vattn"))
++        B, N, C = image_features.shape
++        device = image_features.device
++        total = B * N
++        K = self.get_visual_token_num()
++        voxel_ratio = self.get_voxel_ratio()
++        sal_pool = float(getattr(self, "sal_pool", 1.0))
++        sal_gamma = float(getattr(self, "sal_gamma", 1.0))
++        skel_mode = getattr(self, "sal_skel", "max")
++
++        flat_mask = torch.zeros(total, dtype=torch.bool, device=device)
++        if K is None or K >= total or (sal_type == "qattn" and getattr(self, "_qsel_scores", None) is None):
++            flat_mask[:] = True  # probe pass / no budget
++        else:
++            sal, is_pad = self.token_salience(image_features, images, patchsize, sal_type)
++            all_xyz = self.patch_xyz(intrinsic, patchsize, depths, cam2world).to(device).reshape(-1, 3)
++            valid_mask = torch.isfinite(all_xyz).all(dim=-1) & (all_xyz.abs().sum(dim=-1) > 1e-6) & ~is_pad
++            valid_indices = torch.where(valid_mask)[0]
++            # eligible pool: most salient fraction (never fewer than the budget)
++            n_pool = min(valid_indices.numel(), max(K, int(round(sal_pool * valid_indices.numel()))))
++            pool = valid_indices[sal[valid_indices].topk(n_pool).indices]
++            if n_pool <= K:
++                sel = pool
++            else:
++                w = sal[pool].pow(sal_gamma) if sal_gamma > 0 else None
++                sel = pool[self.voxel_fps_select(all_xyz[pool], K, voxel_ratio, weights=w, skel_mode=skel_mode)]
++            flat_mask[sel] = True
++            self._last_sal_info = {"n_pool": int(n_pool), "n_valid": int(valid_indices.numel()),
++                                   "sel_sal_mean": float(sal[sel].mean())}
++
++        index_masks = flat_mask.view(B, N)
++        image_features = self.get_model().mm_projector(image_features)
++        self._last_index_masks = index_masks
++        self._last_num_visual_tokens = None
++        return image_features, index_masks
++
++    def sketch_prepare(self, intrinsic, images, patchsize, depths, cam2world):
++        """
++        Question-independent scene sketch.
++
++        CoVeR picks M anchors. Every other valid token is assigned to one of its
++        r nearest anchors by a mix of 3D distance and feature cosine. Each group
++        stores the pairwise feature/geometry distance used by the greedy fill.
++        Black padding and patches with no depth are excluded. Nothing is merged:
++        every token keeps its own feature and its original index.
++        """
++        vt = self._encode_views(images)
++        feats = self.get_model().mm_projector(vt)
++        B, N, d = feats.shape
++        device = feats.device
++        h = w = int(math.sqrt(N))
++        pix = images[:, :, :h * patchsize, :w * patchsize].float().reshape(B, images.shape[1], h, patchsize, w, patchsize)
++        is_pad = (pix.amax(dim=(1, 3, 5)) - pix.amin(dim=(1, 3, 5)) < 1e-6).reshape(-1)
++
++        depth = torch.stack([dd.to(device=device, dtype=torch.float32) for dd in depths], 0)
++        depth = depth[:, :h * patchsize, :w * patchsize].reshape(B, h, patchsize, w, patchsize)
++        has_depth = (depth.permute(0, 1, 3, 2, 4).reshape(B, h, w, -1).median(dim=-1).values > 0).reshape(-1)
++
++        xyz = self.patch_xyz(intrinsic, patchsize, depths, cam2world).to(device).reshape(-1, 3)
++        valid = (~is_pad) & has_depth & torch.isfinite(xyz).all(-1) & (xyz.abs().sum(-1) > 1e-6)
++        valid_idx = torch.where(valid)[0]
++        xyz_v = xyz[valid_idx]
++        feat_v = feats.reshape(-1, d)[valid_idx].float()
++        n_valid = int(valid_idx.numel())
++
++        K = int(self.get_visual_token_num())
++        M = min(int(getattr(self, "sketch_M", 384)), K, n_valid)
++        picked = self.voxel_fps_select(xyz_v, M, voxel_ratio=self.get_voxel_ratio())
++        anchor_xyz = xyz_v[picked]
++        anchor_feat = feat_v[picked]
++        M = int(picked.numel())
++
++        dist = torch.cdist(xyz_v, anchor_xyz)
++        s = dist.min(dim=1).values.median().clamp_min(1e-6)
++        r = min(int(getattr(self, "sketch_r", 4)), M)
++        eta = float(getattr(self, "sketch_eta", 0.5))
++        d_k, nn = dist.topk(r, largest=False)
++        fn = F.normalize(feat_v, dim=-1)
++        an = F.normalize(anchor_feat, dim=-1)
++        cos = (fn[:, None, :] * an[nn]).sum(-1)
++        d_assign = eta * (d_k / s).clamp(max=1) + (1.0 - eta) * (1.0 - cos) / 2
++        choice = d_assign.argmin(dim=1)
++        assign = nn.gather(1, choice[:, None]).squeeze(1)
++        assign[picked] = torch.arange(M, device=device)  # each anchor owns itself
++
++        alpha = float(getattr(self, "sketch_alpha", 0.5))
++        sigma_min = float(getattr(self, "sketch_sigma_min", 0.02))
++        groups = []
++        sizes = []
++        for g in range(M):
++            members = torch.where(assign == g)[0]
++            anchor_local = int(torch.where(members == picked[g])[0])
++            xf = fn[members]
++            xx = xyz_v[members]
++            cos_g = xf @ xf.T
++            geo = torch.cdist(xx, xx)
++            sigma = torch.clamp(geo[:, anchor_local].median(), min=sigma_min)
++            D = alpha * (1.0 - cos_g) / 2 + (1.0 - alpha) * (geo / sigma).clamp(max=1)
++            groups.append({
++                "D": D,
++                "anchor_local": anchor_local,
++                "members_global": valid_idx[members],
++            })
++            sizes.append(int(members.numel()))
++
++        self._sketch_info = {
++            "M": M, "n_valid": n_valid, "scale_m": float(s),
++            "group_min": min(sizes), "group_mean": sum(sizes) / len(sizes), "group_max": max(sizes),
++        }
++        return {
++            "groups": groups,
++            "anchor_global": valid_idx[picked],
++            "vt": vt,
++            "shape": tuple(images.shape),
++        }
++
++    def sketch_refine(self, scene, weights, K):
++        """
++        Greedy fill of the local weighted facility-location objective.
++        Starts from the anchors and adds the token with the largest drop in
++        sum_g w_g * E_g until |S| = K. Ties take the lowest group, then the
++        lowest index inside the group.
++        """
++        groups = scene["groups"]
++        M = len(groups)
++        weights = weights.to(device=groups[0]["D"].device, dtype=torch.float32)
++        residual, taken = [], []
++        chosen = []
++        for g, group in enumerate(groups):
++            a = group["anchor_local"]
++            residual.append(group["D"][:, a].clone())
++            mask = torch.zeros(group["D"].shape[0], dtype=torch.bool, device=group["D"].device)
++            mask[a] = True
++            taken.append(mask)
++            chosen.append(group["members_global"][a])
++
++        def winner(g):
++            D, r, sel = groups[g]["D"], residual[g], taken[g]
++            if bool(sel.all()):
++                return 0, torch.tensor(float("-inf"), device=D.device)
++            gains = weights[g] * (r[:, None] - D).clamp_min(0).mean(0)
++            gains = gains.masked_fill(sel, float("-inf"))
++            j = int(torch.argmax(gains))
++            return j, gains[j]
++
++        best = [winner(g) for g in range(M)]
++        gain_now = torch.stack([b[1] for b in best])
++        while len(chosen) < K:
++            g = int(torch.argmax(gain_now))
++            if not torch.isfinite(gain_now[g]):
++                break
++            j = best[g][0]
++            group = groups[g]
++            taken[g][j] = True
++            residual[g] = torch.minimum(residual[g], group["D"][:, j])
++            chosen.append(group["members_global"][j])
++            best[g] = winner(g)
++            gain_now[g] = best[g][1]
++        return torch.stack(chosen)
++
++    def cover(self, intrinsic, images, patchsize, depths, cam2world):
++        image_features = self._encode_views(images)
++        B, N, C = image_features.shape
++        device = image_features.device
++        total = B * N
++
++        self._last_index_masks = None
++
++        K = self.get_visual_token_num()
++        voxel_ratio = self.get_voxel_ratio()
++
++        # Flatten across all views
++        patch_xyz = self.patch_xyz(intrinsic, patchsize, depths, cam2world).to(device)
++        all_xyz = patch_xyz.reshape(-1, 3)
++        total = all_xyz.shape[0]
++
++        # Filter invalid points
++        valid_mask = (
++            torch.isfinite(all_xyz).all(dim=-1)
++            & (all_xyz.abs().sum(dim=-1) > 1e-6)
++        )
++        valid_indices = torch.where(valid_mask)[0]
++        valid_xyz = all_xyz[valid_indices]
++
++        M = valid_xyz.shape[0]
++
++        if M <= K:
++            selected_indices = valid_indices
++        else:
++            selected = self.voxel_fps_select(valid_xyz, K, voxel_ratio=voxel_ratio)
++            selected_indices = valid_indices[selected]
++
++        flat_mask = torch.zeros(total, dtype=torch.bool, device=device)
++        flat_mask[selected_indices] = True
++        index_masks = flat_mask.view(B, N)
++
++        image_features = self.get_model().mm_projector(image_features)
++
++        self._last_index_masks = index_masks
++        self._last_num_visual_tokens = None
++
++        return image_features, index_masks
++
++    # [VMerge]
++    def cover_merge(self, intrinsic, images, patchsize, depths, cam2world):
++        """
++        CoVeR selection + merging instead of pruning.
++
++        The K kept tokens are exactly CoVeR's (voxel skeletons + FPS), so the
++        LLM sees the same number of tokens. Every other valid token is merged
++        (averaged) into the most feature-similar of its `merge_knn` nearest kept
++        tokens in 3D, provided it lies within `merge_radius_scale * voxel_size`
++        and its vision-tower cosine similarity is >= `merge_sim_thresh`;
++        otherwise it is dropped as in CoVeR. Padding / depth-hole tokens are
++        dropped (they have no 3D position).
++
++        Returns:
++            image_features : (B, N, d) projector features, merged values written at kept positions
++            index_masks    : (B, N) bool, kept positions
++            size_map       : (B, N) long, number of tokens represented by each kept position
++        """
++        vt_feats = self.get_model().get_vision_tower()(images)          # (B, N, C)
++        B, N, C = vt_feats.shape
++        device = vt_feats.device
++        total = B * N
++
++        K = self.get_visual_token_num()
++        voxel_ratio = self.get_voxel_ratio()
++        knn = int(getattr(self, "merge_knn", 4))
++        radius_scale = float(getattr(self, "merge_radius_scale", 1.5))
++        sim_thresh = getattr(self, "merge_sim_thresh", 0.5)
++
++        all_xyz = self.patch_xyz(intrinsic, patchsize, depths, cam2world).to(device).reshape(-1, 3)
++        valid_mask = torch.isfinite(all_xyz).all(dim=-1) & (all_xyz.abs().sum(dim=-1) > 1e-6)
++        valid_indices = torch.where(valid_mask)[0]
++        valid_xyz = all_xyz[valid_indices]
++        M = valid_xyz.shape[0]
++
++        # Tokens whose patch has (almost) no depth -- black padding bands, depth holes --
++        # get a bogus 3D position at the camera centre in `patch_xyz`. CoVeR's selection is
++        # kept as-is, but such tokens are never merged into anything (they are dropped).
++        h = w = int(math.sqrt(N))
++        Dstk = torch.stack([dd.to(device=device, dtype=torch.float32) for dd in depths], 0)
++        px_ok = (Dstk[:, : h * patchsize, : w * patchsize] > 0).reshape(B, h, patchsize, w, patchsize)
++        has_depth = (px_ok.float().mean(dim=(2, 4)) >= 0.25).reshape(total)
++
++        self._last_voxel_size = None
++        if M <= K:
++            selected = torch.arange(M, device=device)
++        else:
++            selected = self.voxel_fps_select(valid_xyz, K, voxel_ratio=voxel_ratio)
++        sel_global = valid_indices[selected]
++
++        image_features = self.get_model().mm_projector(vt_feats)         # (B, N, d)
++        d = image_features.shape[-1]
++        flat_feat = image_features.reshape(total, d)
++        flat_mask = torch.zeros(total, dtype=torch.bool, device=device)
++        flat_mask[sel_global] = True
++        cnt = torch.ones(total, device=device)
++        n_merged = 0
++
++        voxel_size = self._last_voxel_size
++        if M > K and voxel_size is not None and knn > 0:
++            is_sel = torch.zeros(M, dtype=torch.bool, device=device)
++            is_sel[selected] = True
++            rest = torch.where(~is_sel & has_depth[valid_indices])[0]    # mergeable, indices into valid set
++            k = min(knn, selected.numel())
++            d_k, i_k = torch.cdist(valid_xyz[rest], valid_xyz[selected]).topk(k, dim=1, largest=False)
++            rest_g = valid_indices[rest]                                 # (R,)
++            cand_g = valid_indices[selected[i_k]]                        # (R, k)
++            vn = F.normalize(vt_feats.reshape(total, C).float(), dim=-1)
++            cos = (vn[rest_g][:, None, :] * vn[cand_g]).sum(-1)         # (R, k)
++            allowed = (d_k <= radius_scale * voxel_size) & has_depth[cand_g]
++            cos = torch.where(allowed, cos, torch.full_like(cos, float("-inf")))
++            best_cos, best_j = cos.max(dim=1)
++            ok = torch.isfinite(best_cos)
++            if sim_thresh is not None:
++                ok &= best_cos >= float(sim_thresh)
++            src_g = rest_g[ok]
++            tgt_g = cand_g.gather(1, best_j[:, None]).squeeze(1)[ok]
++            n_merged = int(ok.sum())
++            if n_merged > 0:
++                acc = flat_feat.float().clone()
++                acc.index_add_(0, tgt_g, flat_feat[src_g].float())
++                cnt.index_add_(0, tgt_g, torch.ones_like(tgt_g, dtype=cnt.dtype))
++                flat_feat = flat_feat.clone()
++                flat_feat[sel_global] = (acc[sel_global] / cnt[sel_global, None]).to(flat_feat.dtype)
++
++        image_features = flat_feat.view(B, N, d)
++        index_masks = flat_mask.view(B, N)
++        self._last_index_masks = index_masks
++        self._last_num_visual_tokens = None
++        self._last_merge_info = {"merged": n_merged, "dropped": int(M - sel_global.numel() - n_merged),
++                                 "invalid": int(total - int(has_depth.sum())), "voxel_size": voxel_size}
++        return image_features, index_masks, cnt.long().view(B, N)
++
++    # [CorrMerge]
++    def corr_merge(self, intrinsic, images, patchsize, depths, cam2world):
++        """
++        Correspondence merging for multi-view 3D VLM tokens.
++
++        Tokens that observe the same 3D surface patch from different views
++        (cycle-consistent reprojection, within footprint distance, and at least
++        as similar as their in-view neighbours) are merged by averaging.
++        All ops are batched; no Python loops over tokens.
++
++        Returns:
++            X_out : (M, d)  merged tokens, ordered by min original index
++            s     : (M,)    component sizes (for the attention bias)
++            rep   : (M,)    min original flat index (v, i, j order) per token
++            V, hw : number of views, tokens per view
++        """
++        vision_tower = self.get_model().get_vision_tower()
++        X = self.get_model().mm_projector(vision_tower(images))   # (V, h*w, d)
++        V, hw, d = X.shape
++        h = w = int(math.sqrt(hw))
++        assert h * w == hw, "corr_merge expects a square token grid per view"
++        P = patchsize
++        device = X.device
++        N = V * hw
++        self._last_index_masks = None
++
++        D = torch.stack([dd.to(device=device, dtype=torch.float32) for dd in depths], 0)      # (V, H, W)
++        T = torch.stack([t.to(device=device, dtype=torch.float32) for t in cam2world], 0)     # (V, 4, 4)
++        K = intrinsic.to(device=device, dtype=torch.float32)
++        K = K[:3, :3].expand(V, 3, 3) if K.dim() == 2 else K[:, :3, :3]
++
++        # ---- STEP 1: token geometry (median depth at the patch centre) ----
++        Dc = D[:, : h * P, : w * P].reshape(V, h, P, w, P).permute(0, 1, 3, 2, 4).reshape(N, P * P)
++        Dn = torch.where(Dc > 0, Dc, torch.full_like(Dc, float("nan")))
++        Z = torch.nanmedian(Dn, dim=1).values                                                # (N,)
++        valid = torch.isfinite(Z) & (Z > 0)
++        Z = torch.where(valid, Z, torch.zeros_like(Z))
++
++        gi, gj = torch.meshgrid(torch.arange(h, device=device), torch.arange(w, device=device), indexing="ij")
++        u = ((gj + 0.5) * P).reshape(-1).repeat(V)
++        y = ((gi + 0.5) * P).reshape(-1).repeat(V)
++        view = torch.arange(V, device=device).repeat_interleave(hw)                          # (N,)
++
++        fx, fy = K[view, 0, 0], K[view, 1, 1]
++        cx, cy = K[view, 0, 2], K[view, 1, 2]
++        cam = torch.stack([(u - cx) / fx * Z, (y - cy) / fy * Z, Z], dim=-1)                   # (N, 3)
++        p = torch.einsum("nij,nj->ni", T[view, :3, :3], cam) + T[view, :3, 3]                 # (N, 3)
++        r = Z * P / ((fx + fy) * 0.5)                                                        # (N,) footprint
++
++        # ---- STEP 2: neighbour-similarity threshold ----
++        Xf = X.reshape(N, d).float()
++        xn = F.normalize(Xf, dim=-1)
++        xg = xn.view(V, h, w, d)
++        sim_sum = torch.zeros(V, h, w, device=device)
++        cnt = torch.zeros(V, h, w, device=device)
++        s_r = (xg[:, :, :-1] * xg[:, :, 1:]).sum(-1)
++        sim_sum[:, :, :-1] += s_r; cnt[:, :, :-1] += 1
++        sim_sum[:, :, 1:] += s_r;  cnt[:, :, 1:] += 1
++        s_d = (xg[:, :-1] * xg[:, 1:]).sum(-1)
++        sim_sum[:, :-1] += s_d; cnt[:, :-1] += 1
++        sim_sum[:, 1:] += s_d;  cnt[:, 1:] += 1
++        tau = (sim_sum / cnt).reshape(N)
++
++        # ---- STEP 3: project every token into every view ----
++        Tinv = torch.linalg.inv(T)
++        c = torch.einsum("vij,nj->nvi", Tinv[:, :3, :3], p) + Tinv[:, :3, 3][None]          # (N, V, 3)
++        cz = c[..., 2]
++        uv = torch.einsum("vij,nvj->nvi", K, c)
++        safe_z = torch.where(cz.abs() > 1e-6, cz, torch.full_like(cz, 1e-6))
++        pj = torch.floor(uv[..., 0] / safe_z / P).long()
++        pi = torch.floor(uv[..., 1] / safe_z / P).long()
++        inb = (cz > 0) & (pj >= 0) & (pj < w) & (pi >= 0) & (pi < h)
++        vids = torch.arange(V, device=device)[None]
++        cell = vids * hw + pi.clamp(0, h - 1) * w + pj.clamp(0, w - 1)                        # (N, V)
++        ok = inb & (vids != view[:, None]) & valid[cell] & valid[:, None]
++        cell = torch.where(ok, cell, torch.full_like(cell, -1))
++
++        # ---- STEP 4: edges ----
++        a_idx, v_idx = torch.nonzero(cell >= 0, as_tuple=True)
++        b_idx = cell[a_idx, v_idx]
++        keep = a_idx < b_idx
++        a_idx, b_idx = a_idx[keep], b_idx[keep]
++        cyc = cell[b_idx, view[a_idx]] == a_idx
++        # knobs (defaults reproduce the spec): dist_scale * (r_a + r_b)/2 ; sim >= max(tau) - sim_margin
++        dist_scale = float(getattr(self, "merge_dist_scale", 1.0))
++        sim_margin = getattr(self, "merge_sim_margin", 0.0)
++        dist = (p[a_idx] - p[b_idx]).norm(dim=-1) < dist_scale * 0.5 * (r[a_idx] + r[b_idx])
++        if sim_margin is None:
++            sim = torch.ones_like(cyc)
++        else:
++            sim = (xn[a_idx] * xn[b_idx]).sum(-1) >= torch.maximum(tau[a_idx], tau[b_idx]) - float(sim_margin)
++        keep = cyc & dist & sim
++        e0, e1 = a_idx[keep], b_idx[keep]
++        if getattr(self, "_merge_debug", False):
++            self._merge_stats = {
++                "valid_tokens": int(valid.sum()), "candidate_pairs": int(a_idx.numel()),
++                "pass_cycle": int(cyc.sum()), "pass_dist": int(dist.sum()), "pass_sim": int(sim.sum()),
++                "pass_cycle_dist": int((cyc & dist).sum()), "edges": int(keep.numel() and keep.sum()),
++                "tau_mean": float(tau[valid].mean()),
++                "pair_sim_mean": float((xn[a_idx] * xn[b_idx]).sum(-1)[cyc & dist].mean()) if int((cyc & dist).sum()) else float("nan"),
++                "pair_dist_over_r_median": float(((p[a_idx] - p[b_idx]).norm(dim=-1) / (0.5 * (r[a_idx] + r[b_idx])))[cyc].median()) if int(cyc.sum()) else float("nan"),
++            }
++
++        # ---- STEP 5: connected components (min-label propagation) ----
++        label = torch.arange(N, device=device)
++        if e0.numel() > 0:
++            for _ in range(64):
++                new = label.scatter_reduce(0, e0, label[e1], reduce="amin")
++                new = new.scatter_reduce(0, e1, new[e0], reduce="amin")
++                if torch.equal(new, label):
++                    break
++                label = new
++        _, label = torch.unique(label, return_inverse=True)
++        M0 = int(label.max().item()) + 1
++        cnt0 = torch.bincount(label, minlength=M0).float()
++        mean_p = torch.zeros(M0, 3, device=device).index_add_(0, label, p) / cnt0[:, None]
++        drift = ((p - mean_p[label]).norm(dim=-1) > r) & (cnt0[label] > 1)
++        label = torch.where(drift, M0 + torch.arange(N, device=device), label)
++        _, label = torch.unique(label, return_inverse=True)
++        M = int(label.max().item()) + 1
++
++        # ---- STEP 6: merge ----
++        s = torch.bincount(label, minlength=M)
++        X_out = torch.zeros(M, d, device=device).index_add_(0, label, Xf) / s[:, None].float()
++        rep = torch.full((M,), N, device=device, dtype=torch.long).scatter_reduce(
++            0, label, torch.arange(N, device=device), reduce="amin")
++        order = torch.argsort(rep)
++        X_out, s, rep = X_out[order].to(X.dtype), s[order], rep[order]
++
++        self._last_num_visual_tokens = M
++        return X_out, s, rep, V, hw
++
++    # [CoVeR]
++    def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attention_mask, past_key_values, labels, images, modalities=["image"], image_sizes=None, depths=None, cam2world=None, intrinsic=None):
+         vision_tower = self.get_vision_tower()
+         # rank_print(modalities)
+         if vision_tower is None or images is None or input_ids.shape[1] == 1:
+@@ -257,8 +1005,16 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+         if isinstance(modalities, str):
+             modalities = [modalities]
+ 
++        # [CorrMerge] per-image component sizes (None when not merging)
++        image_token_sizes = None
++        image_token_vidx = None  # [QSel] per-image global visual indices (None when unknown)
++        self._cover_key_bias = None
++        self._last_num_visual_tokens = None
++        self._last_visual_pos_map = None
++
+         # import pdb; pdb.set_trace()
+         if type(images) is list or images.ndim == 5:
++
+             if type(images) is list:
+                 images = [x.unsqueeze(0) if x.ndim == 3 else x for x in images]
+ 
+@@ -276,145 +1032,268 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+ 
+             concat_images = torch.cat([image for image in images_list], dim=0)
+             split_sizes = [image.shape[0] for image in images_list]
+-            encoded_image_features = self.encode_images(concat_images)
+-            # image_features,all_faster_video_features = self.encode_multimodals(concat_images, video_idx_in_batch, split_sizes)
+-
+-            # This is a list, each element is [num_images, patch * patch, dim]
+-            # rank_print(f"Concat images : {concat_images.shape}")
+-            encoded_image_features = torch.split(encoded_image_features, split_sizes)
+-            image_features = []
+-            for idx, image_feat in enumerate(encoded_image_features):
+-                if idx in video_idx_in_batch:
+-                    image_features.append(self.get_2dPool(image_feat))
++
++            if getattr(self, "token_method", "cover") == "merge":
++                # [CorrMerge] one merged token stream for all views; tokens are
++                # ordered by their first occurrence, so each view keeps a block
++                # of tokens (those first seen in that view) followed by newline.
++                if len(video_idx_in_batch) > 0 or any(sz != 1 for sz in split_sizes):
++                    raise NotImplementedError("corr_merge expects one single-tile image per view")
++                X_out, s, rep, V, hw = self.corr_merge(intrinsic, concat_images, 14, depths, cam2world)
++                per_view = torch.bincount(rep // hw, minlength=V).tolist()
++                feats_per_view = torch.split(X_out, per_view, dim=0)
++                sizes_per_view = torch.split(s, per_view, dim=0)
++                mm_patch_merge_type = getattr(self.config, "mm_patch_merge_type", "flat")
++                newline = None
++                if "unpad" in mm_patch_merge_type:
++                    newline = self.model.image_newline[None].to(device=X_out.device, dtype=X_out.dtype)
++                image_features, image_token_sizes = [], []
++                for f_v, s_v in zip(feats_per_view, sizes_per_view):
++                    if newline is not None:
++                        f_v = torch.cat((f_v, newline), dim=0)
++                        s_v = torch.cat((s_v, s_v.new_ones(1)), dim=0)
++                    image_features.append(f_v)
++                    image_token_sizes.append(s_v)
++            else:
++                size_map = None
++                token_method = getattr(self, "token_method", "cover")
++                if token_method == "vmerge":
++                    # [VMerge] CoVeR selection, non-selected tokens merged into kept ones
++                    encoded_image_features, index_masks, size_map = self.cover_merge(intrinsic, concat_images, 14, depths, cam2world)
++                elif token_method == "qsel":
++                    # [QSel] question-conditioned selection (two-pass, see llava_qwen.generate)
++                    encoded_image_features, index_masks = self.qsel(intrinsic, concat_images, 14, depths, cam2world)
++                elif token_method == "scover":
++                    # [SCoVeR] salience-weighted CoVeR
++                    encoded_image_features, index_masks = self.scover(intrinsic, concat_images, 14, depths, cam2world)
++                elif token_method == "sketch":
++                    # [Sketch] mask was chosen by sketch_prepare + sketch_refine; features are not merged
++                    encoded_image_features = self._encode_views(concat_images)
++                    encoded_image_features = self.get_model().mm_projector(encoded_image_features)
++                    index_masks = self._sketch_mask
++                    self._last_index_masks = index_masks
++                    self._last_num_visual_tokens = None
+                 else:
+-                    image_features.append(image_feat)
+-            # image_features = self.encode_multimodals(concat_images, video_idx_in_batch, split_sizes)
+-            # rank_print(f"Encoded image feats : {[x.shape for x in image_features]}")
+-            # image_features = torch.split(image_features, split_sizes, dim=0)
+-            mm_patch_merge_type = getattr(self.config, "mm_patch_merge_type", "flat")
+-            image_aspect_ratio = getattr(self.config, "image_aspect_ratio", "square")
+-            mm_newline_position = getattr(self.config, "mm_newline_position", "one_token")
+-
+-            if mm_patch_merge_type == "flat":
+-                image_features = [x.flatten(0, 1) for x in image_features]
+-
+-            elif mm_patch_merge_type.startswith("spatial"):
+-                new_image_features = []
+-                for image_idx, image_feature in enumerate(image_features):
+-                    # FIXME: now assume the image is square, and split to 2x2 patches
+-                    # num_patches = h * w, where h = w = sqrt(num_patches)
+-                    # currently image_feature is a tensor of shape (4, num_patches, hidden_size)
+-                    # we want to first unflatten it to (2, 2, h, w, hidden_size)
+-                    # rank0_print("At least we are reaching here")
+-                    # import pdb; pdb.set_trace()
+-                    if image_idx in video_idx_in_batch:  # video operations
+-                        # rank0_print("Video")
+-                        if mm_newline_position == "grid":
+-                            # Grid-wise
+-                            image_feature = self.add_token_per_grid(image_feature)
+-                            if getattr(self.config, "add_faster_video", False):
+-                                faster_video_feature = self.add_token_per_grid(all_faster_video_features[image_idx])
+-                                # Add a token for each frame
+-                                concat_slow_fater_token = []
+-                                # import pdb; pdb.set_trace()
+-                                for _ in range(image_feature.shape[0]):
+-                                    if _ % self.config.faster_token_stride == 0:
+-                                        concat_slow_fater_token.append(torch.cat((image_feature[_], self.model.faster_token[None].to(image_feature.device)), dim=0))
+-                                    else:
+-                                        concat_slow_fater_token.append(torch.cat((faster_video_feature[_], self.model.faster_token[None].to(image_feature.device)), dim=0))
+-                                # import pdb; pdb.set_trace()
+-                                image_feature = torch.cat(concat_slow_fater_token)
+-
+-                                # print("!!!!!!!!!!!!")
+-                        
++                    # [CoVeR]
++                    encoded_image_features, index_masks = self.cover(intrinsic, concat_images, 14, depths, cam2world)
++                # [QSel] global visual index of every emitted token (raster order per view, -1 for newline)
++                add_newline = "unpad" in getattr(self.config, "mm_patch_merge_type", "flat")
++                image_token_vidx, off = [], 0
++                for mk in torch.split(index_masks, split_sizes, dim=0):
++                    mk = mk.reshape(-1)
++                    vidx = torch.where(mk)[0] + off
++                    off += mk.numel()
++                    if add_newline:
++                        vidx = torch.cat((vidx, vidx.new_full((1,), -1)))
++                    image_token_vidx.append(vidx)
++                if size_map is not None:
++                    # per-view sizes in the same order the masked features come out below
++                    # (raster order, then one newline token per view when "unpad")
++                    add_newline = "unpad" in getattr(self.config, "mm_patch_merge_type", "flat")
++                    size_split = torch.split(size_map, split_sizes, dim=0)
++                    mask_split = torch.split(index_masks, split_sizes, dim=0)
++                    image_token_sizes = []
++                    for sm, mk in zip(size_split, mask_split):
++                        s_v = sm[mk]
++                        if add_newline:
++                            s_v = torch.cat((s_v, s_v.new_ones(1)))
++                        image_token_sizes.append(s_v)
++
++                # This is a list, each element is [num_images, patch * patch, dim]
++                # rank_print(f"Concat images : {concat_images.shape}")
++                encoded_image_features = torch.split(encoded_image_features, split_sizes)
++                index_masks = torch.split(index_masks, split_sizes, dim=0)
++
++                image_features = []
++                for idx, image_feat in enumerate(encoded_image_features):
++                    if idx in video_idx_in_batch:
++                        image_features.append(self.get_2dPool(image_feat))
++                    else:
++                        image_features.append(image_feat)
++                # image_features = self.encode_multimodals(concat_images, video_idx_in_batch, split_sizes)
++                # rank_print(f"Encoded image feats : {[x.shape for x in image_features]}")
++                # image_features = torch.split(image_features, split_sizes, dim=0)
++                mm_patch_merge_type = getattr(self.config, "mm_patch_merge_type", "flat")
++                image_aspect_ratio = getattr(self.config, "image_aspect_ratio", "square")
++                mm_newline_position = getattr(self.config, "mm_newline_position", "one_token")
++
++                if mm_patch_merge_type == "flat":
++                    image_features = [x.flatten(0, 1) for x in image_features]
++                    index_masks = [x.flatten(0, 1) for x in index_masks]
++                    image_features = [x[m] for x, m in zip(image_features, index_masks)]
++
++                elif mm_patch_merge_type.startswith("spatial"):
++                    new_image_features = []
++                    for image_idx, (image_feature, index_mask) in enumerate(zip(image_features, index_masks)):
++                        # FIXME: now assume the image is square, and split to 2x2 patches
++                        # num_patches = h * w, where h = w = sqrt(num_patches)
++                        # currently image_feature is a tensor of shape (4, num_patches, hidden_size)
++                        # we want to first unflatten it to (2, 2, h, w, hidden_size)
++                        # rank0_print("At least we are reaching here")
++                        # import pdb; pdb.set_trace()
++                        if image_idx in video_idx_in_batch:  # video operations
++                            # rank0_print("Video")
++                            if mm_newline_position == "grid":
++                                # Grid-wise
++                                image_feature = self.add_token_per_grid(image_feature)
++                                if getattr(self.config, "add_faster_video", False):
++                                    faster_video_feature = self.add_token_per_grid(all_faster_video_features[image_idx])
++                                    # Add a token for each frame
++                                    concat_slow_fater_token = []
++                                    # import pdb; pdb.set_trace()
++                                    for _ in range(image_feature.shape[0]):
++                                        if _ % self.config.faster_token_stride == 0:
++                                            concat_slow_fater_token.append(torch.cat((image_feature[_], self.model.faster_token[None].to(image_feature.device)), dim=0))
++                                        else:
++                                            concat_slow_fater_token.append(torch.cat((faster_video_feature[_], self.model.faster_token[None].to(image_feature.device)), dim=0))
++                                    # import pdb; pdb.set_trace()
++                                    image_feature = torch.cat(concat_slow_fater_token)
++                                new_image_features.append(image_feature)
++                            elif mm_newline_position == "frame":
++                                # Frame-wise
++                                image_feature = self.add_token_per_frame(image_feature)
++
++                                new_image_features.append(image_feature.flatten(0, 1))
++
++                            elif mm_newline_position == "one_token":
++                                # one-token
++                                image_feature = image_feature.flatten(0, 1)
++                                if 'unpad' in mm_patch_merge_type:
++                                    image_feature = torch.cat((
++                                        image_feature,
++                                        self.model.image_newline[None].to(image_feature.device)
++                                    ), dim=0)
++                                new_image_features.append(image_feature)
++                            elif mm_newline_position == "no_token":
++                                new_image_features.append(image_feature.flatten(0, 1))
++                            else:
++                                raise ValueError(f"Unexpected mm_newline_position: {mm_newline_position}")
++                        elif image_feature.shape[0] > 1:  # multi patches and multi images operations
++                            # rank0_print("Single-images")
++                            base_image_feature, base_index_mask = image_feature[0], index_mask[0]
++                            image_feature, index_mask = image_feature[1:], index_mask[1:]
++                            height = width = self.get_vision_tower().num_patches_per_side
++                            assert height * width == base_image_feature.shape[0]
++
++                            if "anyres_max" in image_aspect_ratio:
++                                matched_anyres_max_num_patches = re.match(r"anyres_max_(\d+)", image_aspect_ratio)
++                                if matched_anyres_max_num_patches:
++                                    max_num_patches = int(matched_anyres_max_num_patches.group(1))
++
++                            if image_aspect_ratio == "anyres" or "anyres_max" in image_aspect_ratio:
++                                if hasattr(self.get_vision_tower(), "image_size"):
++                                    vision_tower_image_size = self.get_vision_tower().image_size
++                                else:
++                                    raise ValueError("vision_tower_image_size is not found in the vision tower.")
++                                try:
++                                    # num_patch_width, num_patch_height = get_anyres_image_grid_shape(image_sizes[image_idx], self.config.image_grid_pinpoints, vision_tower_image_size)
++                                    # image_feature = image_feature.view(num_patch_height, num_patch_width, height, width, -1)#(1,1, 27,27,3584)
++                                    image_feature = image_feature.view(1, 1, height, width, -1)#(1,1, 27,27,3584)
++                                    # index_mask = index_mask.view(num_patch_height, num_patch_width, height, width)
++                                    index_mask = index_mask.view(1, 1, height, width)
++                                except Exception as e:
++                                    rank0_print(f"Error: {e}")
++                                    num_patch_width, num_patch_height = 2, 2
++                                # image_feature = image_feature.view(num_patch_height, num_patch_width, height, width, -1)
++                                image_feature = image_feature.view(1, 1, height, width, -1)
++                            else:
++                                image_feature = image_feature.view(2, 2, height, width, -1)
++
++                            if "maxpool2x2" in mm_patch_merge_type:
++                                image_feature = image_feature.permute(4, 0, 2, 1, 3).contiguous()
++                                image_feature = image_feature.flatten(1, 2).flatten(2, 3)
++                                image_feature = nn.functional.max_pool2d(image_feature, 2)
++                                image_feature = image_feature.flatten(1, 2).transpose(0, 1)
++                            elif "unpad" in mm_patch_merge_type and "anyres_max" in image_aspect_ratio and matched_anyres_max_num_patches:
++                                unit = image_feature.shape[2]
++                                image_feature = image_feature.permute(4, 0, 2, 1, 3).contiguous()
++                                image_feature = image_feature.flatten(1, 2).flatten(2, 3)
++                                # image_feature = unpad_image(image_feature, image_sizes[image_idx])
++                                c, h, w = image_feature.shape
++                                times = math.sqrt(h * w / (max_num_patches * unit**2))
++                                if times > 1.1:
++                                    image_feature = image_feature[None]
++                                    image_feature = nn.functional.interpolate(image_feature, [int(h // times), int(w // times)], mode="bilinear")[0]
++                                image_feature = torch.cat((image_feature, self.model.image_newline[:, None, None].expand(*image_feature.shape[:-1], 1).to(image_feature.device)), dim=-1)
++                                image_feature = image_feature.flatten(1, 2).transpose(0, 1)
++                                # Follow Vispruner/SeGPruner
++                                index_mask = index_mask.permute(0, 2, 1, 3).contiguous().unsqueeze(0)
++                                index_mask = index_mask.flatten(1, 2).flatten(2, 3)
++                                # index_mask = unpad_image(index_mask, image_sizes[image_idx])
++                                index_mask = torch.cat((
++                                    index_mask,
++                                    torch.ones(*index_mask.shape[:-1], 1, dtype=torch.bool).to(index_mask.device)
++                                ), dim=-1)
++                                index_mask = index_mask.flatten(1, 2).squeeze(0)
++                                image_feature = image_feature[index_mask]
++
++                            elif "unpad" in mm_patch_merge_type:
++                                image_feature = image_feature.permute(4, 0, 2, 1, 3).contiguous()
++                                image_feature = image_feature.flatten(1, 2).flatten(2, 3)
++                                image_feature = unpad_image(image_feature, image_sizes[image_idx])
++                                image_feature = torch.cat((image_feature, self.model.image_newline[:, None, None].expand(*image_feature.shape[:-1], 1).to(image_feature.device)), dim=-1)
++                                image_feature = image_feature.flatten(1, 2).transpose(0, 1)
++                                index_mask = index_mask.permute(0, 2, 1, 3).contiguous().unsqueeze(0)
++                                index_mask = index_mask.flatten(1, 2).flatten(2, 3)
++                                index_mask = unpad_image(index_mask, image_sizes[image_idx])
++                                index_mask = torch.cat((
++                                    index_mask,
++                                    torch.ones(*index_mask.shape[:-1], 1, dtype=torch.bool).to(index_mask.device)
++                                ), dim=-1)
++                                index_mask = index_mask.flatten(1, 2).squeeze(0)
++                                image_feature = image_feature[index_mask]
++                            else:
++                                image_feature = image_feature.permute(0, 2, 1, 3, 4).contiguous()
++                                image_feature = image_feature.flatten(0, 3)
++                                index_mask = index_mask.permute(0, 2, 1, 3).contiguous()
++                                index_mask = index_mask.flatten(0, 3)
++                                image_feature = image_feature[index_mask]
++
++                            # if "nobase" in mm_patch_merge_type:
++                            #     pass
++                            # else:
++                            #     image_feature = torch.cat((base_image_feature, image_feature), dim=0)
++                            # new_image_features.append(image_feature)
++                            if "nobase" in mm_patch_merge_type:
++                                pass
++                            else:
++                                base_image_feature = base_image_feature[base_index_mask]
++                                # image_feature = torch.cat((base_image_feature, image_feature), dim=0)
++                                # image_feature = base_image_feature
++
+                             new_image_features.append(image_feature)
+-                        elif mm_newline_position == "frame":
+-                            # Frame-wise
+-                            image_feature = self.add_token_per_frame(image_feature)
+-
+-                            new_image_features.append(image_feature.flatten(0, 1))
+-                            
+-                        elif mm_newline_position == "one_token":
+-                            # one-token
+-                            image_feature = image_feature.flatten(0, 1)
+-                            if 'unpad' in mm_patch_merge_type:
+-                                image_feature = torch.cat((
+-                                    image_feature,
+-                                    self.model.image_newline[None].to(image_feature.device)
++                        else:  # single image operations
++                            image_feature = image_feature[0]
++                            index_mask = index_mask[0]
++                            if "unpad" in mm_patch_merge_type:
++                                newline = self.model.image_newline[None].to(
++                                    device=image_feature.device, dtype=image_feature.dtype, non_blocking=True
++                                )
++                                image_feature = torch.cat((image_feature, newline), dim=0)
++                                index_mask = torch.cat((
++                                    index_mask,
++                                    torch.ones(1, dtype=torch.bool).to(index_mask.device)
+                                 ), dim=0)
+-                            new_image_features.append(image_feature)      
+-                        elif mm_newline_position == "no_token":
+-                            new_image_features.append(image_feature.flatten(0, 1))
+-                        else:
+-                            raise ValueError(f"Unexpected mm_newline_position: {mm_newline_position}")
+-                    elif image_feature.shape[0] > 1:  # multi patches and multi images operations
+-                        # rank0_print("Single-images")
+-                        base_image_feature = image_feature[0]
+-                        image_feature = image_feature[1:]
+-                        height = width = self.get_vision_tower().num_patches_per_side
+-                        assert height * width == base_image_feature.shape[0]
+-
+-                        if "anyres_max" in image_aspect_ratio:
+-                            matched_anyres_max_num_patches = re.match(r"anyres_max_(\d+)", image_aspect_ratio)
+-                            if matched_anyres_max_num_patches:
+-                                max_num_patches = int(matched_anyres_max_num_patches.group(1))
+-
+-                        if image_aspect_ratio == "anyres" or "anyres_max" in image_aspect_ratio:
+-                            if hasattr(self.get_vision_tower(), "image_size"):
+-                                vision_tower_image_size = self.get_vision_tower().image_size
+-                            else:
+-                                raise ValueError("vision_tower_image_size is not found in the vision tower.")
+-                            try:
+-                                num_patch_width, num_patch_height = get_anyres_image_grid_shape(image_sizes[image_idx], self.config.image_grid_pinpoints, vision_tower_image_size)
+-                            except Exception as e:
+-                                rank0_print(f"Error: {e}")
+-                                num_patch_width, num_patch_height = 2, 2
+-                            image_feature = image_feature.view(num_patch_height, num_patch_width, height, width, -1)
+-                        else:
+-                            image_feature = image_feature.view(2, 2, height, width, -1)
+-
+-                        if "maxpool2x2" in mm_patch_merge_type:
+-                            image_feature = image_feature.permute(4, 0, 2, 1, 3).contiguous()
+-                            image_feature = image_feature.flatten(1, 2).flatten(2, 3)
+-                            image_feature = nn.functional.max_pool2d(image_feature, 2)
+-                            image_feature = image_feature.flatten(1, 2).transpose(0, 1)
+-                        elif "unpad" in mm_patch_merge_type and "anyres_max" in image_aspect_ratio and matched_anyres_max_num_patches:
+-                            unit = image_feature.shape[2]
+-                            image_feature = image_feature.permute(4, 0, 2, 1, 3).contiguous()
+-                            image_feature = image_feature.flatten(1, 2).flatten(2, 3)
+-                            image_feature = unpad_image(image_feature, image_sizes[image_idx])
+-                            c, h, w = image_feature.shape
+-                            times = math.sqrt(h * w / (max_num_patches * unit**2))
+-                            if times > 1.1:
+-                                image_feature = image_feature[None]
+-                                image_feature = nn.functional.interpolate(image_feature, [int(h // times), int(w // times)], mode="bilinear")[0]
+-                            image_feature = torch.cat((image_feature, self.model.image_newline[:, None, None].expand(*image_feature.shape[:-1], 1).to(image_feature.device)), dim=-1)
+-                            image_feature = image_feature.flatten(1, 2).transpose(0, 1)
+-                        elif "unpad" in mm_patch_merge_type:
+-                            image_feature = image_feature.permute(4, 0, 2, 1, 3).contiguous()
+-                            image_feature = image_feature.flatten(1, 2).flatten(2, 3)
+-                            image_feature = unpad_image(image_feature, image_sizes[image_idx])
+-                            image_feature = torch.cat((image_feature, self.model.image_newline[:, None, None].expand(*image_feature.shape[:-1], 1).to(image_feature.device)), dim=-1)
+-                            image_feature = image_feature.flatten(1, 2).transpose(0, 1)
+-                        else:
+-                            image_feature = image_feature.permute(0, 2, 1, 3, 4).contiguous()
+-                            image_feature = image_feature.flatten(0, 3)
+-                        if "nobase" in mm_patch_merge_type:
+-                            pass
+-                        else:
+-                            image_feature = torch.cat((base_image_feature, image_feature), dim=0)
+-                        new_image_features.append(image_feature)
+-                    else:  # single image operations
+-                        image_feature = image_feature[0]
+-                        if "unpad" in mm_patch_merge_type:
+-                            image_feature = torch.cat((image_feature, self.model.image_newline[None]), dim=0)
+-
+-                        new_image_features.append(image_feature)
+-                image_features = new_image_features
+-            else:
+-                raise ValueError(f"Unexpected mm_patch_merge_type: {self.config.mm_patch_merge_type}")
++                            image_feature = image_feature[index_mask]
++                            new_image_features.append(image_feature)
++                    image_features = new_image_features
++                else:
++                    raise ValueError(f"Unexpected mm_patch_merge_type: {self.config.mm_patch_merge_type}")
+         else:
+-            image_features = self.encode_images(images)
++            image_features, index_masks = self.encode_images(images)
++            image_features = image_features[index_masks].unsqueeze(0)
++
++        # [VMerge] the size vectors must line up with the final per-view token layout
++        if image_token_sizes is not None and any(
++            s.shape[0] != f.shape[0] for s, f in zip(image_token_sizes, image_features)
++        ):
++            rank0_print("[VMerge] token-size/feature length mismatch; attention bias disabled for this sample")
++            image_token_sizes = None
++        if image_token_vidx is not None and (
++            len(image_token_vidx) != len(image_features)
++            or any(v.shape[0] != f.shape[0] for v, f in zip(image_token_vidx, image_features))
++        ):
++            image_token_vidx = None
+ 
+         # TODO: image start / end is not implemented here to support pretraining.
+         if getattr(self.config, "tune_mm_mlp_adapter", False) and getattr(self.config, "mm_use_im_start_end", False):
+@@ -444,6 +1323,8 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+ 
+         new_input_embeds = []
+         new_labels = []
++        new_key_bias = []  # [CorrMerge] log(component size) per position, 0 for text
++        new_vidx = []      # [QSel] global visual index per position, -1 for text/newline
+         cur_image_idx = 0
+         # rank_print("Inserting Images embedding")
+         for batch_idx, cur_input_ids in enumerate(input_ids):
+@@ -451,10 +1332,13 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+             # rank0_print(num_images)
+             if num_images == 0:
+                 cur_image_features = image_features[cur_image_idx]
+-                cur_input_embeds_1 = self.get_model().embed_tokens(cur_input_ids)
++                target_device = self.get_model().embed_tokens.weight.device
++                cur_input_embeds_1 = self.get_model().embed_tokens(cur_input_ids.to(target_device))
+                 cur_input_embeds = torch.cat([cur_input_embeds_1, cur_image_features[0:0]], dim=0)
+                 new_input_embeds.append(cur_input_embeds)
+                 new_labels.append(labels[batch_idx])
++                new_key_bias.append(torch.zeros(cur_input_embeds.shape[0], dtype=torch.float32, device=self.device))
++                new_vidx.append(torch.full((cur_input_embeds.shape[0],), -1, dtype=torch.long, device=self.device))
+                 cur_image_idx += 1
+                 continue
+ 
+@@ -466,22 +1350,33 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+                 cur_input_ids_noim.append(cur_input_ids[image_token_indices[i] + 1 : image_token_indices[i + 1]])
+                 cur_labels_noim.append(cur_labels[image_token_indices[i] + 1 : image_token_indices[i + 1]])
+             split_sizes = [x.shape[0] for x in cur_labels_noim]
+-            cur_input_embeds = self.get_model().embed_tokens(torch.cat(cur_input_ids_noim))
++            target_device = self.get_model().embed_tokens.weight.device
++            cur_input_embeds = self.get_model().embed_tokens(torch.cat(cur_input_ids_noim).to(target_device))
+             cur_input_embeds_no_im = torch.split(cur_input_embeds, split_sizes, dim=0)
+             cur_new_input_embeds = []
+             cur_new_labels = []
++            cur_new_bias = []
++            cur_new_vidx = []
+ 
+             for i in range(num_images + 1):
+                 cur_new_input_embeds.append(cur_input_embeds_no_im[i])
+                 cur_new_labels.append(cur_labels_noim[i])
++                cur_new_bias.append(torch.zeros(cur_input_embeds_no_im[i].shape[0], dtype=torch.float32, device=self.device))
++                cur_new_vidx.append(torch.full((cur_input_embeds_no_im[i].shape[0],), -1, dtype=torch.long, device=self.device))
+                 if i < num_images:
+-                    try:
+-                        cur_image_features = image_features[cur_image_idx]
+-                    except IndexError:
+-                        cur_image_features = image_features[cur_image_idx - 1]
++                    feat_idx = cur_image_idx if cur_image_idx < len(image_features) else cur_image_idx - 1
++                    cur_image_features = image_features[feat_idx]
+                     cur_image_idx += 1
+                     cur_new_input_embeds.append(cur_image_features)
+                     cur_new_labels.append(torch.full((cur_image_features.shape[0],), IGNORE_INDEX, device=cur_labels.device, dtype=cur_labels.dtype))
++                    if image_token_sizes is not None:
++                        cur_new_bias.append(torch.log(image_token_sizes[feat_idx].float()).to(self.device))
++                    else:
++                        cur_new_bias.append(torch.zeros(cur_image_features.shape[0], dtype=torch.float32, device=self.device))
++                    if image_token_vidx is not None:
++                        cur_new_vidx.append(image_token_vidx[feat_idx].to(self.device))
++                    else:
++                        cur_new_vidx.append(torch.full((cur_image_features.shape[0],), -1, dtype=torch.long, device=self.device))
+ 
+             cur_new_input_embeds = [x.to(self.device) for x in cur_new_input_embeds]
+ 
+@@ -491,6 +1386,8 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+ 
+             new_input_embeds.append(cur_new_input_embeds)
+             new_labels.append(cur_new_labels)
++            new_key_bias.append(torch.cat(cur_new_bias))
++            new_vidx.append(torch.cat(cur_new_vidx))
+ 
+         # Truncate sequences to max length as image embeddings can make the sequence longer
+         tokenizer_model_max_length = getattr(self.config, "tokenizer_model_max_length", None)
+@@ -498,6 +1395,8 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+ 
+         new_input_embeds = [x[:tokenizer_model_max_length] for x, modality in zip(new_input_embeds, modalities)]
+         new_labels = [x[:tokenizer_model_max_length] for x, modality in zip(new_labels, modalities)]
++        new_key_bias = [x[:tokenizer_model_max_length] for x in new_key_bias]
++        new_vidx = [x[:tokenizer_model_max_length] for x in new_vidx]
+         # TODO: Hard code for control loss spike
+         # if tokenizer_model_max_length is not None:
+         #     new_input_embeds = [x[:4096] if modality != "video" else x[:tokenizer_model_max_length] for x, modality in zip(new_input_embeds, modalities)]
+@@ -511,9 +1410,11 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+         new_labels_padded = torch.full((batch_size, max_len), IGNORE_INDEX, dtype=new_labels[0].dtype, device=new_labels[0].device)
+         attention_mask = torch.zeros((batch_size, max_len), dtype=attention_mask.dtype, device=attention_mask.device)
+         position_ids = torch.zeros((batch_size, max_len), dtype=position_ids.dtype, device=position_ids.device)
++        key_bias_padded = torch.zeros((batch_size, max_len), dtype=torch.float32, device=self.device)
++        vidx_padded = torch.full((batch_size, max_len), -1, dtype=torch.long, device=self.device)
+         # rank0_print("Prepare pos id")
+ 
+-        for i, (cur_new_embed, cur_new_labels) in enumerate(zip(new_input_embeds, new_labels)):
++        for i, (cur_new_embed, cur_new_labels, cur_bias, cur_vidx) in enumerate(zip(new_input_embeds, new_labels, new_key_bias, new_vidx)):
+             cur_len = cur_new_embed.shape[0]
+             if getattr(self.config, "tokenizer_padding_side", "right") == "left":
+                 new_input_embeds_padded.append(torch.cat((torch.zeros((max_len - cur_len, cur_new_embed.shape[1]), dtype=cur_new_embed.dtype, device=cur_new_embed.device), cur_new_embed), dim=0))
+@@ -521,14 +1422,22 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+                     new_labels_padded[i, -cur_len:] = cur_new_labels
+                     attention_mask[i, -cur_len:] = True
+                     position_ids[i, -cur_len:] = torch.arange(0, cur_len, dtype=position_ids.dtype, device=position_ids.device)
++                    key_bias_padded[i, -cur_len:] = cur_bias
++                    vidx_padded[i, -cur_len:] = cur_vidx
+             else:
+                 new_input_embeds_padded.append(torch.cat((cur_new_embed, torch.zeros((max_len - cur_len, cur_new_embed.shape[1]), dtype=cur_new_embed.dtype, device=cur_new_embed.device)), dim=0))
+                 if cur_len > 0:
+                     new_labels_padded[i, :cur_len] = cur_new_labels
+                     attention_mask[i, :cur_len] = True
+                     position_ids[i, :cur_len] = torch.arange(0, cur_len, dtype=position_ids.dtype, device=position_ids.device)
++                    key_bias_padded[i, :cur_len] = cur_bias
++                    vidx_padded[i, :cur_len] = cur_vidx
+ 
+         new_input_embeds = torch.stack(new_input_embeds_padded, dim=0)
++        # [CorrMerge] additive key bias log(s), consumed by the attention pre-hook in llava_qwen.py
++        self._cover_key_bias = key_bias_padded if image_token_sizes is not None else None
++        # [QSel] sequence position -> global visual token index
++        self._last_visual_pos_map = vidx_padded if image_token_vidx is not None else None
+         # rank0_print("tokenizer padding")
+ 
+         if _labels is None:
+@@ -552,7 +1461,8 @@ def prepare_inputs_labels_for_multimodal(self, input_ids, position_ids, attentio
+             position_ids[:, split_position:] += right_add
+         # import pdb; pdb.set_trace()
+         # rank0_print("Finish preparing")
+-        return None, position_ids, attention_mask, past_key_values, new_input_embeds, new_labels
++        num_visual = self._last_num_visual_tokens if self._last_num_visual_tokens is not None else image_features[0].shape[0]
++        return None, position_ids, attention_mask, past_key_values, new_input_embeds, new_labels, num_visual
+ 
+     def initialize_vision_tokenizer(self, model_args, tokenizer):
+         if model_args.mm_use_im_patch_token:
+         

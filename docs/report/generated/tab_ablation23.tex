@@ -1,0 +1,34 @@
+\begin{tabular}{@{}l ccc c c@{}}
+\toprule
+\textbf{Variant (one change to \ours{})} & \textbf{EM@1} & \textbf{CIDEr} & \textbf{ROUGE-L} & \textbf{$\Delta$EM} & \textbf{$p$} \\
+\midrule
+\rowcolor{oursrow}\ours{} & 29.01 & 84.2 & 43.1 & -- & -- \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Optimizer}} \\
+\quad k-means (Lloyd, $k$-means++ seeding) instead of e-means & 29.01 & 84.0 & 43.2 & $+0.00$ & 1.00 \\
+\quad count-proportional revival (original e-means rule) & 28.58 & 83.4 & 42.7 & $-0.43$ & 0.06 \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Weights}} \\
+\quad no weights ($w\equiv1$: no coverage prior, no relevance) & 28.60 & 84.0 & 42.9 & $-0.41$ & 0.22 \\
+\quad no relevance ($\gamma=0$) & 28.60 & 84.8 & 43.2 & $-0.41$ & 0.23 \\
+\quad no coverage prior & 28.77 & 83.1 & 42.7 & $-0.24$ & 0.36 \\
+\quad no 3D smoothing of relevance ($\eta=0$) & 28.83 & 83.5 & 42.9 & $-0.17$ & 0.48 \\
+\quad no floor ($\rho=0$) & 28.94 & 83.8 & 43.0 & $-0.06$ & 0.84 \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Clustering space}} \\
+\quad geometry only ($z$ = 3D position) & 28.49 & 83.0 & 42.5 & $-0.51$ & 0.04 \\
+\quad appearance only ($z$ = PCA features) & 28.75 & 84.5 & 43.2 & $-0.26$ & 0.34 \\
+\quad no 3D at all (appearance space, no prior, no smoothing) & 28.86 & 84.0 & 43.0 & $-0.15$ & 0.59 \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Emission}} \\
+\quad cluster-mean features instead of medoids & 28.75 & 85.8 & 43.4 & $-0.26$ & 0.38 \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Relevance without the scene prefill}} \\
+\quad relevance from layer 2 (no scene prefill; 2-layer pass) & 28.28 & 83.3 & 42.5 & $-0.73$ & 0.03 \\
+\quad relevance from layer 0 (no scene prefill; no transformer layer) & 28.30 & 84.2 & 42.9 & $-0.71$ & 0.04 \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Reference}} \\
+\quad \ours{} re-run, unchanged (run-to-run noise) & 28.77 & 83.9 & 42.9 & $-0.24$ & 0.14 \\
+\quad random non-padding tokens & 27.57 & 83.2 & 42.2 & $-1.43$ & $<10^{-3}$ \\
+\bottomrule
+\end{tabular}

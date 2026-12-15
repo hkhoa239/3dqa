@@ -1,0 +1,45 @@
+\begin{tabular}{@{}l ccc c c cc@{}}
+\toprule
+ & \multicolumn{3}{c}{\textbf{ScanQA}} & \textbf{OpenEQA} & \textbf{SQA3D} & & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-5}\cmidrule(lr){6-6}
+\textbf{Method} & EM@1 & CIDEr & ROUGE-L & L-Match & EM@1 & \textbf{Avg.} & \textbf{Rel.} \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{All 8{,}748 tokens}} \\
+LLaVA-OV-7B & 28.2 & 83.6 & 42.6 & 59.1 & 51.7 & 54.1 & 100.0 \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Retain 54\% tokens (OpenEQA: 56\%)}} \\
+DTC \citep{huang2025dtc} & 27.8 & -- & -- & -- & -- & -- & -- \\
+VisPruner \citep{zhang2025vispruner} & 27.7 & 80.5 & 41.3 & 59.1 & 50.9 & 53.3 & 98.5 \\
+SeGPruner \citep{li2026segpruner} & 28.5 & 83.8 & 42.6 & 58.9 & \textbf{51.7} & 54.1 & 100.0 \\
+CoVeR \citep{bui2026cover} & 28.7 & \textbf{85.0} & \textbf{43.2} & 58.9 & \textbf{51.7} & 54.3 & 100.4 \\
+\rowcolor{oursrow}\textbf{\ours{} (ours)} & \textbf{28.9} & 84.7 & 43.1 & \textbf{60.1}$^{\diamond}$ & \textbf{51.7} & \textbf{54.7}$^{\diamond}$ & \textbf{101.1}$^{\diamond}$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Retain 40\% tokens (OpenEQA: 43\%)}} \\
+DTC \citep{huang2025dtc} & 27.7 & -- & -- & -- & -- & -- & -- \\
+VisPruner \citep{zhang2025vispruner} & 28.0 & 80.3 & 41.4 & 58.4 & 51.0 & 53.1 & 98.3 \\
+SeGPruner \citep{li2026segpruner} & 28.2 & 81.9 & 42.0 & 58.0 & 51.5 & 53.4 & 98.9 \\
+CoVeR \citep{bui2026cover} & \textbf{28.9} & \textbf{85.5} & \textbf{43.4} & 58.6 & \textbf{51.7} & 54.3 & 100.5 \\
+\rowcolor{oursrow}\textbf{\ours{} (ours)} & \textbf{28.9} & 83.8 & 42.8 & \textbf{60.4}$^{\diamond}$ & \textbf{51.7} & \textbf{54.6}$^{\diamond}$ & \textbf{101.0}$^{\diamond}$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Retain 23\% tokens (OpenEQA: 26\%)}} \\
+DTC \citep{huang2025dtc} & 27.7 & -- & -- & -- & -- & -- & -- \\
+VisPruner \citep{zhang2025vispruner} & 26.9 & 77.1 & 40.1 & 57.1 & 49.5 & 51.5 & 95.4 \\
+SeGPruner \citep{li2026segpruner} & 27.7 & 78.9 & 40.7 & 57.5 & 50.6 & 52.4 & 97.1 \\
+CoVeR \citep{bui2026cover} & 28.5 & \textbf{85.5} & \textbf{43.2} & 57.7 & \textbf{51.7} & 53.9 & 99.7 \\
+\rowcolor{oursrow}\textbf{\ours{} (ours)} & \textbf{29.0} & 84.2 & 43.1 & \textbf{60.3}$^{\diamond}$ & 51.6 & \textbf{54.6}$^{\diamond}$ & \textbf{101.1}$^{\diamond}$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Retain 14\% tokens (OpenEQA: 17\%)}} \\
+DTC \citep{huang2025dtc} & 26.7 & -- & -- & -- & -- & -- & -- \\
+VisPruner \citep{zhang2025vispruner} & 24.8 & 71.7 & 37.5 & 55.9 & 49.0 & 49.9 & 92.2 \\
+SeGPruner \citep{li2026segpruner} & 26.4 & 75.2 & 38.9 & 56.0 & 49.7 & 50.8 & 94.2 \\
+CoVeR \citep{bui2026cover} & 27.9 & 82.4 & 42.2 & 56.8 & \textbf{51.2} & 52.9 & 98.0 \\
+\rowcolor{oursrow}\textbf{\ours{} (ours)} & \textbf{28.7} & \textbf{83.2} & \textbf{42.6} & \textbf{60.1}$^{\diamond}$ & 51.0 & \textbf{54.2}$^{\diamond}$ & \textbf{100.3}$^{\diamond}$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Retain 9\% tokens (OpenEQA: 8\%)}} \\
+DTC \citep{huang2025dtc} & 26.1 & -- & -- & -- & 48.0 & -- & -- \\
+VisPruner \citep{zhang2025vispruner} & 23.4 & 66.9 & 35.6 & 51.5 & 45.7 & 46.4 & 85.9 \\
+SeGPruner \citep{li2026segpruner} & 24.5 & 71.2 & 37.0 & 52.5 & 48.4 & 48.4 & 89.6 \\
+CoVeR \citep{bui2026cover} & 27.1 & 81.4 & 41.5 & 53.0 & 48.6 & 50.5 & 93.5 \\
+\rowcolor{oursrow}\textbf{\ours{} (ours)} & \textbf{28.5} & \textbf{83.0} & \textbf{42.3} & \textbf{58.2}$^{\diamond}$ & \textbf{50.1} & \textbf{53.2}$^{\diamond}$ & \textbf{98.5}$^{\diamond}$ \\
+\bottomrule
+\end{tabular}

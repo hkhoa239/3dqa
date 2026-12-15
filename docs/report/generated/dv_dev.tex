@@ -1,0 +1,11 @@
+\begin{tabular}{@{}l ccc ccc c@{}}
+\toprule
+ & \multicolumn{3}{c}{\textbf{ScanQA dev} EM (CIDEr)} & \multicolumn{3}{c}{\textbf{SQA3D val} EM} & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+\textbf{Configuration} & 9\% & 14\% & 23\% & 8\% & 17\% & 26\% & \textbf{Mean EM} \\
+\midrule
+\rowcolor{oursrow}\ours{} ($\beta=0$, $c=0.4$), seed 0 & 20.62 (99.7) & 22.11 (99.8) & 21.71 (100.7) & 45.19 & 47.26 & 47.69 & 34.10 \\
+\ours{} + SigLIP focus ($\beta=0.25$), seed 0 & 20.72 (96.9) & 21.12 (99.4) & 21.31 (99.2) & 44.86 & 46.06 & 46.73 & 33.47 \\
+CoVeR (our run) & 19.62 (97.3) & 20.02 (96.3) & 21.31 (100.2) & 45.91 & 46.63 & 46.88 & 33.40 \\
+\bottomrule
+\end{tabular}

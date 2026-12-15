@@ -1,0 +1,21 @@
+\begin{tabular}{@{}l ccc ccc@{}}
+\toprule
+ & \multicolumn{3}{c}{\textbf{ScanQA} EM} & \multicolumn{3}{c}{\textbf{SQA3D} EM} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+\textbf{Variant} & 9\% & 14\% & 23\% & 8\% & 17\% & 26\% \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Seed 0}} \\
+DIEM, rank 128, fixed 0.1\,m prior & 26.87 & 28.32 & 28.60 & 48.62 & 50.07 & 50.84 \\
+DIEM, exact metric (rank 1024), fixed prior & 27.47 & 27.68 & 28.47 & 49.25 & 50.44 & 51.44 \\
+\quad + voxel-skeleton anchors ($0.4K$) & 27.72 & 27.83 & 28.21 & 49.02 & 49.87 & 51.12 \\
+\quad + budget-matched prior ($c=0.4$) = \ours{} & 26.93 & 28.45 & 28.88 & 50.07 & 50.18 & 51.21 \\
+\qquad + SigLIP focus ($\beta=0.25$) & 26.95 & 28.02 & 28.83 & 49.19 & 50.27 & 50.41 \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Mean of seeds 0, 1, 2}} \\
+rank 128, fixed 0.1\,m prior & 26.68 & 28.10 & 28.53 & 48.89 & 50.51 & 51.24 \\
+exact metric, budget-matched prior ($c=0.4$) = \ours{} & 26.99 & 28.12 & 28.71 & 49.94 & 50.44 & 51.34 \\
+\ours{} + SigLIP focus ($\beta=0.25$) & 27.19 & 28.08 & 28.75 & 48.78 & 50.42 & 50.70 \\
+\midrule
+CoVeR (our run) & 26.42 & 27.49 & 28.45 & 48.85 & 50.78 & 51.26 \\
+\bottomrule
+\end{tabular}

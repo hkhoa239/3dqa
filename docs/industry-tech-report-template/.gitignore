@@ -1,0 +1,27 @@
+# LaTeX build files
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+*.nav
+*.snm
+*.vrb
+*.xdv
+
+# PDF output (optional - remove if you want to track PDFs)
+# *.pdf
+
+# Editor files
+*.swp
+*~
+.DS_Store
+
+# Claude
+.claude/

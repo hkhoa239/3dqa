@@ -1,0 +1,16 @@
+\begin{tikzpicture}
+\begin{axis}[emqcurve, title={SQA3D test, EM@1 ($n{=}3{,}519$)}, ymin=45, ymax=52.5]
+\addplot[cEMQ, mark=*] coordinates {(9,50.07) (14,51.04) (23,51.58) (40,51.66) (54,51.69)};
+\addlegendentry{EMQ (ours)}
+\addplot[cCoVeR, mark=square*, mark size=2.1pt] coordinates {(9,48.6) (14,51.2) (23,51.7) (40,51.7) (54,51.7)};
+\addlegendentry{CoVeR}
+\addplot[cSeG, mark=triangle*, mark size=2.1pt] coordinates {(9,48.4) (14,49.7) (23,50.6) (40,51.5) (54,51.7)};
+\addlegendentry{SeGPruner}
+\addplot[cVis, mark=diamond*, mark size=2.1pt] coordinates {(9,45.7) (14,49.0) (23,49.5) (40,51.0) (54,50.9)};
+\addlegendentry{VisPruner}
+\addplot[cDTC, mark=pentagon*, mark size=2.1pt] coordinates {(9,48.0)};
+\addlegendentry{DTC}
+\addplot[cRef, dashed, thin, mark=none] coordinates {(8,51.7) (60,51.7)};
+\addlegendentry{All 8{,}748 tokens}
+\end{axis}
+\end{tikzpicture}

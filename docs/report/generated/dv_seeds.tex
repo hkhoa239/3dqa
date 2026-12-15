@@ -1,0 +1,20 @@
+\begin{tabular}{@{}ll cc ccc c c@{}}
+\toprule
+ & & \multicolumn{2}{c}{\textbf{CoVeR}} & \multicolumn{3}{c}{\textbf{\ours{}, EM per seed}} & \textbf{\ours{}} & \textbf{vs CoVeR run} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-7}\cmidrule(lr){8-8}\cmidrule(lr){9-9}
+\textbf{Data} & \textbf{Budget} & published & our run & seed 0 & seed 1 & seed 2 & mean $\pm$ std & net per seed ($p$ range) \\
+\midrule
+ScanQA & 9\% & 27.1 & 26.42 & 26.93 & 27.21 & 26.82 & 26.99$\pm$0.20 & +24/+37/+19 (0.05--0.34) \\
+ScanQA & 14\% & 27.9 & 27.49 & 28.45 & 28.04 & 27.87 & 28.12$\pm$0.30 & +45/+26/+18 (0.02--0.34) \\
+ScanQA & 23\% & 28.5 & 28.45 & 28.88 & 28.86 & 28.41 & 28.71$\pm$0.27 & +20/+19/-2 (0.23--0.95) \\
+ScanQA & 40\% & 28.9 & 28.49$^{\dagger}$ & 29.11 & 28.98 & 28.96 & 29.02$\pm$0.08 & +0/-3/-12 (0.30--1.00)$^{\dagger}$ \\
+ScanQA & 54\% & 28.7 & -- & 28.43 & 28.39 & 28.77 & 28.53$\pm$0.21 & -- \\
+\midrule
+SQA3D & 8\% & 48.6 & 48.85 & 50.07 & 49.70 & 50.04 & 49.94$\pm$0.21 & +43/+30/+42 (0.02--0.11) \\
+SQA3D & 17\% & 51.2 & 50.78 & 50.18 & 50.21 & 50.92 & 50.44$\pm$0.42 & -21/-20/+5 (0.19--0.79) \\
+SQA3D & 26\% & 51.7 & 51.26 & 51.21 & 51.07 & 51.75 & 51.34$\pm$0.36 & -2/-7/+17 (0.25--0.94) \\
+SQA3D & 43\% & 51.7 & -- & 51.52 & 51.63 & 51.63 & 51.60$\pm$0.07 & -- \\
+SQA3D & 56\% & 51.7 & -- & 51.52 & 51.35 & 51.72 & 51.53$\pm$0.18 & -- \\
+\bottomrule
+\multicolumn{9}{@{}l}{\footnotesize $^{\dagger}$ScanQA 40\%: our CoVeR run covers 2{,}748 of the 4{,}675 questions; the paired tests use those.} \\
+\end{tabular}

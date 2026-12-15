@@ -1,0 +1,613 @@
+\documentclass[]{style}
+
+% === Graphics & Figures ===
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{subcaption}
+\usepackage{caption}
+\usepackage{adjustbox}
+\graphicspath{{figure/}}
+
+% === Tables ===
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{makecell}
+\usepackage{colortbl}
+
+% === Colors ===
+\usepackage[table]{xcolor}
+\definecolor{headergray}{gray}{0.90}
+\definecolor{rowgray}{gray}{0.95}
+\definecolor{oursrow}{HTML}{E8F1FC}
+\definecolor{codebg}{RGB}{245,246,247}
+\definecolor{codeframe}{RGB}{200,200,200}
+% chart series: reference categorical palette, slots 1-5 in fixed order (validated for adjacent pairs in line
+% charts); identity is also carried by marker shape, and every value is listed in Table "published"
+\definecolor{cEMQ}{HTML}{2A78D6}
+\definecolor{cCoVeR}{HTML}{EB6834}
+\definecolor{cSeG}{HTML}{1BAF7A}
+\definecolor{cVis}{HTML}{EDA100}
+\definecolor{cDTC}{HTML}{E87BA4}
+\definecolor{cRef}{HTML}{52514E}
+
+% === Math ===
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{mathtools}
+\usepackage{amsthm}
+
+% === Fonts & Typography ===
+\usepackage{fontawesome5}
+\usepackage{inconsolata}
+\usepackage{microtype}
+
+% === Text & Layout ===
+\usepackage{enumitem}
+\usepackage{ragged2e}
+
+% === Code Listings ===
+\usepackage{listings}
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  xleftmargin=0.5em,
+  xrightmargin=0.5em,
+  aboveskip=0.5em,
+  belowskip=0.5em
+}
+
+% === Boxes ===
+\usepackage[most]{tcolorbox}
+\tcbuselibrary{listings,breakable,skins}
+
+% === Plots & diagrams ===
+\usepackage{tikz}
+\usetikzlibrary{positioning,fit,backgrounds,arrows.meta,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\pgfplotsset{
+  emqcurve/.style={
+    width=\linewidth, height=5.6cm,
+    grid=major, grid style={draw=black!10},
+    axis line style={draw=black!45}, tick style={draw=black!45},
+    tick label style={font=\scriptsize}, label style={font=\small}, title style={font=\small},
+    legend style={font=\scriptsize, draw=none, fill=white, fill opacity=0.85, text opacity=1, row sep=-1pt},
+    legend cell align=left, legend pos=south east,
+    every axis plot/.append style={line width=1.1pt, mark size=1.9pt},
+    xmode=log, xmin=7.5, xmax=62,
+    xtick={9,14,23,40,54}, xticklabels={9,14,23,40,54},
+    xlabel={Token budget (\% of 8{,}748)}, ylabel={EM@1 (\%)},
+  },
+}
+
+% === Appendix ===
+\usepackage[toc,page,header]{appendix}
+
+% === Hyperlinks & References (keep near end) ===
+\usepackage{hyperref}
+
+% === Algorithms (after hyperref) ===
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\algrenewcommand\algorithmicensure{\textbf{Output:}}
+
+% === Theorems ===
+\theoremstyle{plain}
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+\crefname{proposition}{Proposition}{Propositions}
+\crefname{lemma}{Lemma}{Lemmas}
+
+% === Notation ===
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\V}{\mathcal{V}}
+\newcommand{\ours}{EMQ}
+\newcommand{\wcov}{w^{\mathrm{cov}}}
+\newcommand{\Jmed}{J_{\mathrm{med}}}
+\newcommand{\TODO}{\textcolor{red}{[TODO]}}   % pending results; search for \TODO before release
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+
+\input{generated/n_full.tex}
+
+\title{EMQ: Question-Weighted e-Means Quantization of Multi-View Visual Tokens for 3D Question Answering}
+
+\renewcommand{\authorlist}{%
+  \authorfont\sffamily\bfseries
+  Anonymous Authors%
+}
+
+\affiliation[]{Affiliation withheld for review}
+
+\abstract{
+Multi-view vision--language models answer questions about a 3D scene from many posed frames, and pay for it in visual tokens: twelve views give LLaVA-OneVision 8,748 of them. Coverage-based pruning chooses tokens from 3D geometry alone, while attention-based selection concentrates on what the question mentions but tends to keep the same object from several views. We cast token selection as \emph{question-weighted quantization of the scene's token field}: choose $K$ original tokens that best represent all tokens in a joint geometry--appearance space, where each token's weight is a voxel-equalized coverage prior times the question relevance read from the language model itself. A high-resolution quantization argument shows that this weighting allocates tokens sub-linearly in relevance, between the two extremes of pure coverage and pure relevance ranking. Two observations make the method practical. Because the images precede the question in the prompt, the visual key--value cache is question-independent, so one prefill per scene serves the relevance probe of every question. The weighted objective is solved in tens of milliseconds by a weighted variant of e-means, and every cluster emits its medoid, an original patch, at a provable factor-2 cost. \ours{} is training-free. With LLaVA-OneVision-7B and twelve views, it has the highest ScanQA exact match among published token-reduction methods (DTC, VisPruner, SeGPruner and CoVeR) at every budget from 9\% to 54\% of the tokens (tied with CoVeR at 40\%), with the largest margins at the smallest budgets (28.5 and 28.7 at 9\% and 14\%, against 27.1 and 27.9 for CoVeR, the strongest), and the highest SQA3D exact match at 9\% (50.1 vs.\ 48.6). From 23\% upward CoVeR keeps a higher CIDEr. On the ScanNet episodes of OpenEQA, \ours{} scores 58.2--60.4 LLM-Match across budgets, against 53.0--58.9 published for CoVeR on the full benchmark. The price is one prefill per scene, shared by the scene's questions, plus about 80--120\,ms per question for relevance and selection.
+}
+\checkdata[\faCode~Code]{\texttt{LLaVA-NeXT/llava/model/\{emq,emeans\}.py}, \texttt{scripts/emq\_lab.py}, \texttt{scripts/paper\_tables.py}}
+\checkdata[\faCalendar~Date]{November 2026}
+
+\begin{document}
+
+\maketitle
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Vision--language models (VLMs) now answer questions about 3D scenes from a handful of posed RGB-D frames, without a 3D encoder \citep{li2024llavaov,zheng2025video3dllm,qi2025gpt4scene}. The price is the visual sequence. LLaVA-OneVision \citep{li2024llavaov} turns each $384\times384$ view into $27\times27$ SigLIP \citep{zhai2023siglip} patches, so twelve views produce $N=8{,}748$ visual tokens before the question is read, and prefill cost grows with that length. Most of these tokens are redundant: overlapping views film the same surfaces, and a question usually concerns a few objects. Selecting a small subset of tokens is therefore the natural lever.
+
+Existing selectors fall into two families. \emph{Coverage} methods such as CoVeR \citep{bui2026cover} and CoverPrune \citep{ling2026coverprune} choose tokens that spread over the reconstructed scene. They are deterministic and question-agnostic. \emph{Importance} methods rank tokens by attention or text similarity \citep{chen2024fastv,zhang2025sparsevlm,zhang2025vispruner,li2026segpruner}. They concentrate on what the question mentions, but the highest-scoring tokens are often near-duplicates of one object seen from several views. The published results make the gap visible at small budgets: with 9\% of the tokens on ScanQA, CoVeR reaches 27.1 exact match (EM), SeGPruner 24.5 and VisPruner 23.4, against 28.2 with all tokens \citep{bui2026cover}.
+
+We take a different view of the problem. Selecting $K$ tokens to stand in for $N$ is a \emph{quantization} problem: every token should be close to a kept one, and closeness should matter more where the question looks. We make this precise as a weighted $k$-medoids objective in a joint space of 3D position and appearance. Each token's weight multiplies a coverage prior, which gives every occupied 10\,cm voxel the same mass, by a floored, 3D-smoothed relevance read from the language model's own attention. Classical high-resolution quantization theory \citep{gersho1979asymptotically,zador1982asymptotic,graf2000foundations} then predicts the behaviour of this objective: the optimal token density grows sub-linearly with relevance. It recovers pure coverage when relevance is switched off and pure relevance ranking in the limit of infinitely sharp weights, and in between it gives relevant objects finer resolution without starving the rest of the scene.
+
+Two observations make the objective practical. First, relevance from the language model normally costs a forward pass over the full sequence for every question. But in the standard prompt the images precede the question, and a causal decoder's keys and values at a position depend only on the tokens before it. The visual prefix's key--value cache is therefore question-independent (\cref{prop:kv}): one prefill per scene serves every question's relevance probe, which then costs tens of milliseconds. ScanQA asks 66 questions per scene on average. Second, the weighted objective is solved by a weighted variant of e-means \citep{bessa2026emeans}, mini-batch $k$-means with exponential moving averages, which we adapt to our regime of about $10^4$ points and $n/K$ between 1.4 and 40. Each cluster emits its medoid, an original patch at its original position, so the language model never sees an averaged feature. This projection costs at most a factor of two in the objective (\cref{prop:medoid}).
+
+\paragraph{Contributions.}
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \textbf{A formulation.} Token selection as question-weighted quantization of the multi-view 3D token field, with a voxel mass-equalization lemma for the coverage prior and an allocation law that explains how the weights trade coverage against relevance (\cref{sec:objective}).
+  \item \textbf{A scene-amortized question probe.} Prefix key--value invariance turns a per-question full forward pass into one prefill per scene plus a short probe per question (\cref{sec:probe}).
+  \item \textbf{An optimizer with guarantees.} Weighted e-means with distortion-proportional revival, a finalization step that never increases the objective, an exact token budget, and a factor-2 bound for medoid emission (\cref{sec:emeans,sec:emission}).
+  \item \textbf{An evaluation with the costs included.} Results on the full ScanQA (4,675 questions) and SQA3D (3,519) splits and the ScanNet episodes of OpenEQA (1,079), compared with the published results of four token-reduction methods; results at very small budgets; ablations; and a measured cost breakdown (\cref{sec:experiments}).
+\end{itemize}
+
+% =====================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{3D scene understanding with language models.} One line of work injects 3D features into a language model \citep{hong20233dllm,zhu2024llava3d}. A second feeds posed video frames to a general VLM and adds positional cues \citep{zheng2025video3dllm,qi2025gpt4scene}; LLaVA-OneVision with uniformly sampled views is a strong training-free instance \citep{li2024llavaov}. We evaluate on ScanQA \citep{azuma2022scanqa}, SQA3D \citep{ma2023sqa3d} and OpenEQA \citep{majumdar2024openeqa}, built on ScanNet \citep{dai2017scannet} and, for part of OpenEQA, HM3D. These multi-frame models are where visual-token cost is largest.
+
+\paragraph{Visual token reduction.} For single-image and video VLMs, tokens are pruned by attention inside the language model \citep{chen2024fastv,zhang2025sparsevlm}, by encoder-side saliency \citep{yang2025visionzip}, by the vision encoder's own attention followed by duplicate removal \citep{zhang2025vispruner}, or merged by similarity \citep{bolya2023tome,shang2024prumerge}. Diversity-based selectors avoid redundancy, either question-agnostically \citep{alvar2025divprune} or conditioned on the instruction through a determinantal point process \citep{zhang2025cdpruner}. Closest to our objective are recent methods that combine query relevance with coverage. QCPruner maximizes a query-weighted facility-location objective \citep{he2026qcpruner}; GMC selects a grounded coreset and transports discarded tokens' attention messages onto it \citep{qian2026gmc}; Bifocal splits the budget between query-focused, image-intrinsic and pooled coarse tokens \citep{yin2026bifocal}. None of these uses 3D geometry.
+
+\paragraph{Token reduction for multi-view 3D reasoning.} DTC compresses the tokens of multi-frame VLMs with voxel-based dynamic token compression, combining 3D spatial priors with visual semantics \citep{huang2025dtc}. CoVeR \citep{bui2026cover} back-projects every patch with depth and pose, keeps one representative per occupied voxel for 40\% of the budget, and fills the rest by farthest-point sampling (FPS), a greedy heuristic for the $k$-center problem \citep{gonzalez1985clustering}. CoverPrune casts selection as optimal transport with a feature--spatial--temporal cost \citep{ling2026coverprune}. SeGPruner first keeps attention-salient tokens and then adds spatially diverse ones \citep{li2026segpruner}. \ours{} differs in three ways: its objective is a weighted mean distortion in which relevance and coverage enter one weight, rather than a sum of two stages; its relevance comes from the answering model's own attention, at amortized cost; and it never merges features.
+
+\paragraph{Clustering and quantization.} $k$-means \citep{lloyd1982least,macqueen1967some} and its mini-batch variants \citep{sculley2010web} minimize mean squared distortion; $k$-medoids \citep{kaufman1990finding} restricts centres to data points. e-means \citep{bessa2026emeans} trains $k$-means with exponential moving averages of cluster statistics, as used for VQ-VAE codebooks \citep{vandenoord2017vqvae}, and sets batch size and step size from fitted scaling laws. The asymptotic theory of optimal quantization relates the density of optimal centres to the data density \citep{gersho1979asymptotically,zador1982asymptotic,graf2000foundations}; we use it to explain what our weights do.
+
+\paragraph{Prefix reuse in LLM serving.} Serving systems share the key--value cache of common prompt prefixes across requests \citep{kwon2023vllm,zheng2024sglang}. We use the same invariance for a different purpose: to read the relevance of every visual token for a new question at the cost of the question's own tokens.
+
+% =====================================================================
+\section{Method}
+\label{sec:method}
+
+\Cref{fig:overview} summarizes \ours{} and \cref{alg:emq} lists it step by step. We first fix notation (\cref{sec:setting}), then build the space in which tokens are compared (\cref{sec:geometry,sec:embedding}), the per-token weight (\cref{sec:prior,sec:probe,sec:weights}), the objective (\cref{sec:objective}), and the optimizer and emission rule that turn it into $K$ tokens (\cref{sec:emeans,sec:emission}).
+
+\begin{figure}[t]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+  box/.style={draw=spatheme!65, rounded corners=2pt, fill=white, align=center, font=\scriptsize,
+              text width=26mm, minimum height=11mm, inner sep=2.5pt},
+  arr/.style={-{Stealth[length=1.7mm]}, line width=0.7pt, draw=black!60},
+  lane/.style={rounded corners=4pt, inner sep=6pt},
+]
+% once per scene
+\node[box] (views) at (0,0) {12 posed RGB-D views};
+\node[box] (enc) at (3.3,0) {SigLIP + projector\\$N{=}8{,}748$ tokens $f_i, x_i$};
+\node[box] (geo) at (6.6,0) {3D back-projection $p_i$;\\drop padding, fill depth holes};
+\node[box] (emb) at (9.9,0) {Joint space $z_i{=}[p_i;\,\mathrm{PCA}(f_i)]$;\\coverage prior $\wcov_i$};
+\node[box] (pre) at (3.3,-1.75) {LLM prefill of header + visual prefix $\Rightarrow$ KV cache};
+% per question
+\node[box] (q) at (0,-3.7) {Question $q$};
+\node[box] (probe) at (3.3,-3.7) {Probe: $q$ over the cached prefix to layer 20 $\Rightarrow r_i$};
+\node[box] (w) at (6.6,-3.7) {3D smoothing, floor:\\$w_i=\wcov_i(\rho+\hat r_i)^{\gamma}$};
+\node[box] (em) at (9.9,-3.7) {Weighted e-means on $\{(z_i,w_i)\}$, $K$ clusters};
+\node[box] (ans) at (13.2,-3.7) {$K$ medoids (original patches) $\Rightarrow$ LLM answer};
+\draw[arr] (views) -- (enc);
+\draw[arr] (enc) -- (geo);
+\draw[arr] (geo) -- (emb);
+\draw[arr] (enc) -- (pre);
+\draw[arr] (pre) -- (probe);
+\draw[arr] (q) -- (probe);
+\draw[arr] (probe) -- (w);
+\draw[arr] (w) -- (em);
+\draw[arr] (em) -- (ans);
+\draw[arr] (emb.south) -- ++(0,-0.75) -| ($(w.north)+(0.35,0)$);
+\draw[arr] ($(emb.south)+(0.35,0)$) -- ($(em.north)+(0.35,0)$);
+\begin{scope}[on background layer]
+  \node[lane, fill=spabg!8, fit=(views)(enc)(geo)(emb)(pre),
+        label={[font=\scriptsize\sffamily\bfseries, text=spatheme, anchor=south west]north west:Once per scene (cached, shared by all its questions)}] {};
+  \node[lane, fill=black!4, fit=(q)(probe)(w)(em)(ans),
+        label={[font=\scriptsize\sffamily\bfseries, text=black!70, anchor=north west]south west:Per question}] {};
+\end{scope}
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\ours{} at a glance. Geometry, the joint embedding, the coverage prior and the key--value cache of the visual prefix are computed once per scene. Each question runs only its own tokens over the cache to read relevance, re-weights the scene's tokens, quantizes them into $K$ clusters, and answers from the $K$ medoids, which are original patch tokens at their original positions.}
+\label{fig:overview}
+\end{figure}
+
+\subsection{Setting and notation}
+\label{sec:setting}
+
+A scene is observed in $V$ posed RGB-D views ($V=12$). The vision tower maps each view to a $27\times27$ grid of patches, giving $N=729V$ tokens. Token $i$ has a SigLIP feature $f_i\in\R^{1152}$, a projected feature $x_i\in\R^{3584}$ that the language model consumes, a view and raster slot $(v_i,u_i)$, and a 3D point $p_i$ (\cref{sec:geometry}). The official LLaVA-OneVision prompt is
+\begin{equation}
+  \underbrace{t^{(0)}}_{\text{system, user header}}\;\underbrace{X_1\,\texttt{nl}\;X_2\,\texttt{nl}\cdots X_V\,\texttt{nl}}_{\text{visual prefix}}\;\underbrace{t^{(1)}}_{\text{question, template}},
+  \label{eq:prompt}
+\end{equation}
+where $X_v$ holds the kept tokens of view $v$ in raster order and \texttt{nl} is the learned per-view newline token. A selector returns $S\subseteq\{1,\dots,N\}$ with $|S|=K$; newline and text tokens are always kept, and the answer is decoded greedily from \eqref{eq:prompt} with $X_v=\{x_i: i\in S, v_i=v\}$.
+
+\subsection{Scene geometry}
+\label{sec:geometry}
+
+Each pixel with depth $D>0$ is back-projected with the intrinsic of the resized-and-padded frame and the camera pose. A patch's point $p_i$ is the mean over its pixels \emph{with valid depth}. Averaging over all 196 pixels instead, as the CoVeR code does, places a pixel without depth at the camera centre $\mathbf t_v$, so the patch point becomes $\phi_i p_i+(1-\phi_i)\mathbf t_v$, where $\phi_i$ is the patch's valid-depth fraction (\cref{lem:dilution}, \cref{app:proofs}); a patch without any depth then sits on the camera centre, in empty space. We drop patches whose pixels are constant (the padding bars of resize-and-pad, about 1,950 per scene). A non-padding patch with less than 50\% valid depth (glass, screens, registration borders) inherits the mean position of its valid 4-neighbours on the image grid, iterated until all such patches are filled. The resulting valid set $\V$ has $n=|\V|\approx6{,}800$ tokens.
+
+\subsection{Joint geometry--appearance space}
+\label{sec:embedding}
+
+With $\hat f_i=f_i/\lVert f_i\rVert$, centred features projected on their top $r=64$ principal directions $U$ (computed per scene), $a_i=U^\top(\hat f_i-\bar f)$, we embed
+\begin{equation}
+  z_i=\Big[\,\frac{p_i-\bar p}{\sigma_p}\;;\;\sqrt{\lambda}\,\frac{a_i}{\sigma_f}\,\Big]\in\R^{3+r},\qquad
+  \sigma_p^2=\tfrac1n\textstyle\sum_i\lVert p_i-\bar p\rVert^2,\quad \sigma_f^2=\tfrac1n\sum_i\lVert a_i\rVert^2 .
+  \label{eq:z}
+\end{equation}
+Both blocks have zero mean and unit mean squared norm, so $\lambda$ alone balances them; we use $\lambda=1$. Then $\lVert z_i-z_j\rVert^2=\lVert p_i-p_j\rVert^2/\sigma_p^2+\lambda\lVert a_i-a_j\rVert^2/\sigma_f^2$: two tokens are close only if they are near in space \emph{and} look alike, which keeps touching objects apart.
+
+\subsection{Coverage prior}
+\label{sec:prior}
+
+Let $\nu(i)=\lfloor p_i/\delta\rfloor$ be the voxel of token $i$ ($\delta=0.1$\,m), $m_\nu$ the number of valid tokens in voxel $\nu$, and $G_\delta$ the number of occupied voxels. Normalizing $1/m_{\nu(i)}$ to mean one gives
+\begin{equation}
+  \wcov_i=\frac{n}{G_\delta\,m_{\nu(i)}} .
+  \label{eq:wcov}
+\end{equation}
+\begin{lemma}[Voxel mass equalization]
+\label{lem:voxel}
+Every occupied voxel carries the same prior mass: $\sum_{i\in\nu}\wcov_i=n/G_\delta$.
+\end{lemma}
+\begin{proof}
+$\sum_{i\in\nu} n/(G_\delta m_\nu)=m_\nu\cdot n/(G_\delta m_\nu)$.
+\end{proof}
+Under the prior, geometric mass is proportional to occupied surface area at 10\,cm resolution, not to how many patches observed it: a table seen in five views weighs as much as one seen once. Inside a voxel, duplicates can still shift mass, so the invariance holds at voxel scale.
+
+\subsection{Scene-amortized question probe}
+\label{sec:probe}
+
+Let $h^{(\ell)}_t$ be the hidden state at position $t$ entering layer $\ell$ of a decoder-only transformer with causal attention, RoPE \citep{su2024roformer} and position-wise normalization and MLPs, and $K^{(\ell)}_t,V^{(\ell)}_t$ its key and value.
+
+\begin{proposition}[Prefix key--value invariance]
+\label{prop:kv}
+Split a sequence $e_{1:T}$ into a prefix $e_{1:s}$ and a suffix. (a) For every layer $\ell$ and every $t\le s$, $h^{(\ell)}_t$, $K^{(\ell)}_t$ and $V^{(\ell)}_t$ depend only on $e_{1:t}$. (b) Running the suffix alone at positions $s+1,\dots,T$ over the cached prefix keys and values yields the same suffix hidden states and attention rows as one forward pass over $e_{1:T}$.
+\end{proposition}
+The proof is an induction over layers (\cref{app:proofs}). In \eqref{eq:prompt} the question follows the images, so the visual prefix's cache is question-independent. \ours{} prefills $t^{(0)}$ and the full visual prefix once per scene (all $N$ tokens, about 1.27\,s). For a question, it runs only the $m\approx20$--$60$ tokens of $t^{(1)}$ through layers $0,\dots,L$ with $L=20$ (of 28), and reads the attention of the suffix rows on each visual slot, averaged over the $H=28$ heads (with grouped-query attention, \citealp{ainslie2023gqa}, head $h$ reads key head $g(h)$) and the $m$ rows:
+\begin{equation}
+  r_i=\frac{1}{Hm}\sum_{h=1}^{H}\sum_{q=1}^{m}\operatorname{softmax}_{j\le s+q}\!\Big(\frac{\langle Q^{(L)}_{h,q},K^{(L)}_{g(h),j}\rangle}{\sqrt{d_h}}\Big)\Big|_{j=\mathrm{slot}(i)} .
+  \label{eq:r}
+\end{equation}
+The cache is then cropped back to the prefix. By \cref{prop:kv}(b), $r_i$ equals the full-forward attention; answering from the cache with nothing pruned matched a fresh prefill on 24 of 24 test questions. Only relative values of $r$ matter below; the mass that attention puts on header tokens (attention sinks, \citealp{xiao2024sinks}) and newlines is discarded.
+
+\subsection{Relevance field and weights}
+\label{sec:weights}
+
+Relevance is restricted to $\V$ and spread to 3D neighbours with a row-stochastic Gaussian kernel $\mathbf P$ over the 32 nearest valid tokens in 3D ($\sigma=0.5$\,m):
+\begin{equation}
+  \tilde r=(1-\eta)\,r+\eta\,\mathbf P r,\qquad \hat r_i=\tilde r_i\big/\tfrac1n\textstyle\sum_j\tilde r_j,\qquad
+  w_i=\wcov_i\,(\rho+\hat r_i)^{\gamma},
+  \label{eq:w}
+\end{equation}
+with $\eta=0.5$, floor $\rho=0.1$ and $\gamma=1$. Smoothing uses 3D distance, not $z$: ScanQA answers are often a neighbour of what the question names (``what is next to the curtains?''). Because $\hat r$ has mean one, the floor has a fixed meaning: a token of zero relevance keeps $\rho/(1+\rho)\approx9\%$ of the weight of an average one, so no surface loses all its mass.
+
+\subsection{Objective}
+\label{sec:objective}
+
+The selection we want is a weighted $k$-medoids problem,
+\begin{equation}
+  \min_{S\subseteq\V,\ |S|=K}\ \Jmed(S)=\sum_{i\in\V} w_i\min_{j\in S}\lVert z_i-z_j\rVert^2,
+  \label{eq:kmed}
+\end{equation}
+which we relax to weighted $k$-means, $\min_{C}J(C)=\sum_i w_i\min_k\lVert z_i-c_k\rVert^2$, solve approximately (\cref{sec:emeans}), and project back (\cref{sec:emission}). Medoids are feasible centres, so $J(C^\star)\le\Jmed(S^\star)$.
+
+\paragraph{What the weights do.} Model the tokens as samples of a density $\mu$ of intrinsic dimension $d$ in $z$-space with a smooth weight $w(z)$, and let $\lambda(z)$ be the density of centres, $\int\lambda=K$. A cell at $z$ has volume $1/\lambda$ and mean squared radius $\propto\lambda^{-2/d}$, so $J\approx c_d\int w\mu\,\lambda^{-2/d}$. Minimizing under the budget constraint gives the classical result \citep{gersho1979asymptotically,graf2000foundations}
+\begin{equation}
+  \lambda^\star(z)\ \propto\ \big(w(z)\,\mu(z)\big)^{\frac{d}{d+2}} .
+  \label{eq:alloc}
+\end{equation}
+With $w=\wcov(\rho+\hat r)^\gamma$ this has three consequences. For $\gamma=0$, $\wcov\mu$ is roughly constant per unit of occupied surface (\cref{lem:voxel}), so tokens spread uniformly over the scene: a mean-distortion analogue of $k$-center coverage that, unlike FPS, is not driven by outliers. For $\gamma>0$, token density at fixed area grows as $(\rho+\hat r)^{\gamma d/(d+2)}$, which is \emph{sub-linear} in relevance: for a surface ($d=2$) and $\gamma=1$, a region 100 times more relevant gets 10 times the density, not 100 times. As $\gamma\to\infty$ the weights concentrate on the most relevant tokens and the optimum approaches pure relevance ranking, which spends the whole budget on relevance and keeps adding views of the same object. \Cref{eq:alloc} is asymptotic and our $n/K$ is small, so it explains qualitative behaviour, not exact allocations.
+
+\subsection{Weighted e-means}
+\label{sec:emeans}
+
+Each cluster keeps exponential moving averages of its weighted count $N_k$, weighted sum $S_k$ and weighted distortion $E_k$; its centre is $c_k=S_k/N_k$. Initial centres are $K$ tokens drawn without replacement with probability $\propto w$ \citep{efraimidis2006weighted}. Each epoch shuffles $\V$ into batches $\mathcal B$ of size $B$; for every batch, with $a(i)$ the nearest centre and step $\alpha_t$,
+\begin{equation}
+  N_k\leftarrow(1-\alpha_t)N_k+\alpha_t\!\!\sum_{i\in\mathcal B,\,a(i)=k}\!\! w_i,\quad
+  S_k\leftarrow(1-\alpha_t)S_k+\alpha_t\!\!\sum_{a(i)=k}\!\! w_iz_i,\quad
+  E_k\leftarrow(1-\alpha_t)E_k+\alpha_t\!\!\sum_{a(i)=k}\!\! w_i\lVert z_i-c_k\rVert^2 .
+  \label{eq:ema}
+\end{equation}
+$B$ and $\alpha_0$ follow the scaling laws of e-means \citep{bessa2026emeans}, with a cosine schedule $\alpha_t=\alpha_0(\epsilon+(1-\epsilon)\tfrac12(1+\cos\frac{\pi t}{M}))$, $\epsilon=0.1$, over $T=10$ epochs (for $n\approx6{,}800$: $B=1{,}024$ or $2{,}048$, $\alpha_0=0.19$--$0.57$, 30--60 steps). Unrolled, $c_k$ is a weighted mean of every token ever assigned to $k$, with older batches forgotten geometrically; $B=n$ with $\alpha\equiv1$ is weighted Lloyd. We adapt e-means in three ways.
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Weighted statistics}, so the averages estimate the weighted objective (up to a common factor $B/n$).
+  \item \textbf{Distortion-proportional revival.} After each step, a cluster with $N_k<0.1\,\bar N$ is dead. Each dead cluster is paired with a live donor drawn with probability $\propto E_k$, which is split along a random direction into $c_k\pm0.25\sqrt{E_k/N_k}\,u$. A split can reduce a cluster's distortion by at most $E_k$, and with relevance weights $E_k$ is large exactly where the question puts weight and the fit is poor; the original method draws donors by count.
+  \item \textbf{Finalization}: one weighted Lloyd step from the averaged centres, then a final assignment.
+\end{itemize}
+\begin{proposition}[Finalization never increases the objective]
+\label{prop:final}
+Let $a_0$ assign each token to its nearest averaged centre, $C$ be the weighted means under $a_0$, and $a$ the nearest-centre assignment for $C$. Then $J(C,a)\le J(C^{\mathrm{ema}},a_0)$.
+\end{proposition}
+e-means carries no convergence guarantee, and neither does its original form; we run a fixed ten epochs. On a real scene ($n=5{,}243$), it reaches equal or lower weighted distortion than 20 Lloyd iterations from $k$-means++ seeding \citep{arthur2007kmeanspp}, 5--16$\times$ faster.
+
+\subsection{Medoid emission}
+\label{sec:emission}
+
+Every non-empty cluster emits $m_k=\argmin_{i:a(i)=k}\lVert z_i-c_k\rVert$. If fewer than $K$ clusters are non-empty, the budget is topped up with the tokens of largest weighted residual $w_i\lVert z_i-c_{a(i)}\rVert^2$. The language model receives the original $x_{m_k}$ at their original slots.
+\begin{proposition}[Exact budget]
+\label{prop:budget}
+If $n\ge K$, \ours{} returns exactly $K$ distinct tokens.
+\end{proposition}
+\begin{proposition}[Medoid projection]
+\label{prop:medoid}
+Fix an assignment $a$ and centres $C$, and let $S$ hold the member of each cluster nearest to its centre. If every $c_k$ is the weighted mean of its cluster, $\Jmed(S)\le2J(C,a)$, hence $\Jmed(S)\le2\,\frac{J(C,a)}{J(C^\star)}\,\Jmed(S^\star)$. For arbitrary centres, $\Jmed(S)\le4J(C,a)$.
+\end{proposition}
+The factor 4 covers the implementation exactly (medoids are chosen under the final assignment, whose centres are the means of the previous one); the factor 2 holds one step earlier. Averaging a cluster's features would be optimal for the relaxation, but the language model was trained on single patches. Merged features have been reported to lose to pruning \citep{bui2026cover}, and mean emission lowers EM in our ablation (\cref{tab:ablation}).
+
+\begin{algorithm}[t]
+\caption{\ours{} for one scene and its questions. Steps 1--4 run once per scene.}
+\label{alg:emq}
+\small
+\begin{algorithmic}[1]
+\Require views with depth and pose; questions $q_1,q_2,\dots$; budget $K$
+\Ensure an answer per question from $K$ visual tokens
+\State $f, x\gets$ SigLIP and projector features of all $N$ patches
+\State $p\gets$ valid-pixel back-projection; drop padding; fill depth holes; $\V\gets$ valid tokens \Comment{\cref{sec:geometry}}
+\State $z\gets$ joint embedding \eqref{eq:z}; \ $\wcov\gets$ \eqref{eq:wcov}
+\State $\mathcal C\gets$ KV cache of $[t^{(0)};\,X_1\texttt{nl}\cdots X_V\texttt{nl}]$ with all $N$ tokens \Comment{\cref{prop:kv}}
+\For{each question $q$}
+  \State $r\gets$ layer-$L$ attention of $t^{(1)}(q)$ over $\mathcal C$, \eqref{eq:r}; crop $\mathcal C$ back to the prefix
+  \State $w\gets\wcov\,(\rho+\hat r)^\gamma$ with 3D smoothing \eqref{eq:w}
+  \State $(C,a)\gets$ weighted e-means$(z,w,K)$ with revival and finalization \Comment{\cref{sec:emeans}}
+  \State $S\gets\{\argmin_{a(i)=k}\lVert z_i-c_k\rVert\}_k$, topped up to $K$ by $w_i\lVert z_i-c_{a(i)}\rVert^2$ \Comment{\cref{prop:budget}}
+  \State answer $q$ from $[t^{(0)};\,\{x_i\}_{i\in S}$ in (view, raster) order with newlines$;\,t^{(1)}(q)]$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Cost.} Per scene: one vision pass (needed by any selector), geometry and embedding (about 25\,ms) and one prefill of about 8.8k tokens. Per question: the probe, $O(L\,m\,N\,d)$; e-means, $O((T+2)\,n\,K\,(3+r))$ distance operations; and the answer pass at budget $K$. \Cref{sec:efficiency} reports measured times.
+
+% =====================================================================
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Setup}
+\label{sec:setup}
+
+\paragraph{Model and inputs.} LLaVA-OneVision-Qwen2-7B \citep{li2024llavaov,yang2024qwen2} with FlashAttention-2 \citep{dao2024flashattention2}, 12 uniformly sampled frames per scene resized and padded to 384, and 729 tokens per view. Decoding is greedy with the model's repetition penalty of 1.05 and at most 128 new tokens. Back-projection uses the camera intrinsic corrected for resize-and-pad.
+
+\paragraph{Data.} ScanQA validation (4,675 questions, 71 scenes) and SQA3D test (3,519 questions, 67 scenes, official prompt with situation and question concatenated), each at 9, 14, 23, 40 and 54\% of the tokens. OpenEQA EM-EQA \citep{majumdar2024openeqa} has 1,636 questions over 89 ScanNet and 63 HM3D episodes; we evaluate the 1,079 questions of the ScanNet episodes at 8, 17, 26, 43 and 56\% of the tokens, the budgets of the published results. The HM3D episodes need depth and poses rendered in a simulator and are not yet evaluated (\TODO). For each ScanNet episode we use the 12 frames that the official extraction and the 12-view sampling select (frames $\mathrm{round}(i\cdot599/12)$ of the first 600). For budgets without published baselines (2 and 5\%) and for ablations, we use fixed subsets: every 4th ScanQA question (1,169) and every 3rd SQA3D question (1,173).
+
+\paragraph{Baselines.} All baseline numbers are the published results of \citet[Table~2]{bui2026cover} for LLaVA-OneVision-7B with twelve views: the model with all tokens, DTC \citep{huang2025dtc}, VisPruner \citep{zhang2025vispruner}, SeGPruner \citep{li2026segpruner} and CoVeR \citep{bui2026cover}. Those runs use the camera intrinsic of the CoVeR code, while \ours{} uses the intrinsic corrected for resize-and-pad.
+
+\paragraph{Metrics.} Exact match (EM@1) against any reference answer after lower-casing, and for ScanQA also CIDEr \citep{vedantam2015cider} and ROUGE-L \citep{lin2004rouge}. OpenEQA is scored with LLM-Match: a judge model grades each answer against the reference from 1 to 5, and the score is the mean of $100(s-1)/4$. We use the official prompt with GPT-4o as the judge, which is the judge of the published OpenEQA results \citep[App.~A.3]{bui2026cover}; the original GPT-4 checkpoint is no longer served. Every \ours{} hyperparameter is fixed across budgets and datasets (\cref{tab:hparams}).
+
+\subsection{Comparison with published results}
+\label{sec:main}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\textbf{Comparison with published token-reduction results} for LLaVA-OneVision-7B with 12 views. Baseline rows are the results reported by \citet[Table~2]{bui2026cover}; \ours{} rows are our runs on the full ScanQA val ($n=\nFullScanQA$) and SQA3D test ($n=\nFullSQA$) splits and the ScanNet episodes of OpenEQA. Avg.\ is the mean over benchmarks, with ScanQA counted once as the mean of its three metrics; Rel.\ is the mean percentage of the all-token score kept per benchmark (these definitions reproduce the published columns). Bold marks the best value per budget. ``--'': not reported. LLM-Match is judged by GPT-4o in all rows. $^{\diamond}$\ours{}'s OpenEQA score covers the 1,079 ScanNet questions, while the published scores cover all 1,636 questions; Avg.\ and Rel.\ marked $^{\diamond}$ use this score and are therefore not strictly comparable (a Rel.\ above 100 partly reflects the different question sets). The baseline runs use the CoVeR code's camera intrinsic and \ours{} the corrected one.}
+\label{tab:published}
+\begin{adjustbox}{max width=\textwidth}
+\input{generated/tab_published.tex}
+\end{adjustbox}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.49\textwidth}
+\centering
+\input{generated/fig_curves_scanqa.tex}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.49\textwidth}
+\centering
+\input{generated/fig_curves_sqa.tex}
+\end{subfigure}
+\caption{Exact match against token budget (log scale) on the full splits: \ours{} (our runs) and the published results of \citet[Table~2]{bui2026cover}. The dashed line is the published all-token result. DTC reports SQA3D only at 9\%. All values are listed in \cref{tab:published}.}
+\label{fig:curves}
+\end{figure}
+
+\Cref{tab:published,fig:curves} place \ours{} among published token-reduction methods under the same model, views and budgets.
+
+\paragraph{ScanQA.} \ours{} has the highest exact match at every budget, tied with CoVeR at 40\%. Its margin over CoVeR, the strongest baseline, grows as the budget shrinks: $+0.2$ at 54\%, $0.0$ at 40\%, $+0.5$ at 23\%, $+0.8$ at 14\% and $+1.4$ at 9\%; at 9\% it is 2.4--5.1 points above DTC, SeGPruner and VisPruner. \ours{}'s exact match is almost flat across budgets (28.5--29.0) and above the published all-token result (28.2) at every budget, which is consistent with pruning removing distracting tokens, although the all-token number comes from a different run. CIDEr and ROUGE-L follow the same ordering at 9--14\% (83.0 vs.\ 81.4 CIDEr for CoVeR at 9\%), but from 23\% upward CoVeR keeps the higher CIDEr (85.5 vs.\ 84.2 at 23\% and 83.8 at 40\%) and, by at most 0.6 points, the higher ROUGE-L.
+
+\paragraph{SQA3D.} \ours{} leads at 9\% (50.1 against 48.6 for CoVeR, 48.4 for SeGPruner, 48.0 for DTC and 45.7 for VisPruner), is 0.1--0.2 points behind CoVeR at 14--23\% (51.0 and 51.6 against 51.2 and 51.7), and equals the best published score at 40--54\% (51.7, the all-token score).
+
+\paragraph{OpenEQA.} \ours{} scores 58.2, 60.1, 60.3, 60.4 and 60.1 LLM-Match at 8, 17, 26, 43 and 56\% of the tokens, against 53.0, 56.8, 57.7, 58.6 and 58.9 published for CoVeR and 51.5--59.1 for the other methods. The margin over CoVeR is largest at the smallest budget (5.2 points at 8\%) and shrinks to 1.2 points at 56\%, and \ours{}'s score is almost flat across budgets. These \ours{} scores cover the ScanNet episodes only (the caveat in the caption of \cref{tab:published}).
+
+\paragraph{Average over benchmarks.} With the ScanNet-only OpenEQA score, \ours{}'s Avg.\ and Rel.\ are the highest at every budget: 53.2 and 98.5 at 9\% against 50.5 and 93.5 for CoVeR, 54.6 and 101.1 at 23\% against 53.9 and 99.7, and 54.7 and 101.1 at 54\% against 54.3 and 100.4.
+
+\subsection{Very small budgets}
+\label{sec:lowbudget}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\textbf{\ours{} at seven budgets} on the evaluation subsets (every 4th ScanQA and every 3rd SQA3D question). No published baseline reports 2 or 5\% of the tokens. Subset scores are higher than full-split scores (at 9\%, by 1.3 EM on ScanQA), so this table should be read across budgets, not against \cref{tab:published}.}
+\label{tab:subset}
+\input{generated/tab_subset.tex}
+\end{table}
+
+\Cref{tab:subset} extends \ours{} to budgets below the published range. With 2\% of the tokens (175, about 15 per view), \ours{} keeps 27.4 EM on the ScanQA subset and 49.2 on SQA3D; with 5\%, it keeps 29.3 and 52.0, within 0.6 and 0.4 points of its own 9\% scores on the same questions. Most of the accuracy is retained down to about 5\% of the tokens; the drop becomes visible only at 2\%.
+
+\subsection{Ablations}
+\label{sec:ablation}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\textbf{Ablations} on the ScanQA subset at 14\% of the tokens ($n=1{,}169$). Each indented row changes one component of the row above it. The question-agnostic rows set $\gamma=0$. Changing the e-means seed alone moves the question-agnostic variant by 0.6 EM, so differences below about 0.6 EM are within noise.}
+\label{tab:ablation}
+\begin{tabular}{@{}lc@{}}
+\toprule
+\textbf{Variant} & \textbf{EM} \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Control}} \\
+\quad Random non-padding tokens & 27.46 \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Question-agnostic part} ($\gamma=0$)} \\
+\quad Joint space + coverage prior + medoids, without hole filling & 28.91 \\
+\qquad geometry only ($\lambda=0$) & 27.37 \\
+\qquad without the coverage prior & 27.72 \\
+\qquad cluster-mean features instead of medoids & 28.31 \\
+\quad with depth-hole filling & 29.43 \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Relevance} ($\gamma=1$, hole filling)} \\
+\rowcolor{oursrow}\quad \ours{} (full-scene probe, 3D smoothing) & \textbf{29.77} \\
+\qquad without 3D smoothing ($\eta=0$) & 29.08 \\
+\qquad sharper weights ($\gamma=2,\ \rho=0.02$ or $\gamma=4,\ \rho=0.01$) & 29.43 \\
+\qquad probe over a 2,450-token codebook instead of the full scene$^{\ast}$ & 29.51 \\
+\qquad hard split: $\alpha K$ by relevance, rest by coverage ($\alpha=0.3/0.5/0.7$) & 29.08\,/\,29.26\,/\,29.60 \\
+\bottomrule
+\multicolumn{2}{@{}l}{\footnotesize $^{\ast}$Without hole filling.}
+\end{tabular}
+\end{table}
+
+\Cref{tab:ablation} isolates the components. Selecting random non-padding tokens scores 27.46, 1.5--2.0 points below the full question-agnostic variant (28.91 without and 29.43 with hole filling). In the question-agnostic part, both the appearance block and the coverage prior matter, each costing 1.2--1.5 EM when removed; geometry alone ($\lambda=0$, 27.37) is no better than random selection, and emitting cluster means instead of original patches costs 0.6. Filling depth holes adds 0.5. With relevance, the 3D smoothing contributes 0.7; sharper weights ($\gamma=2$ or 4) are worse than $\gamma=1$, as \cref{eq:alloc} suggests (too little diminishing return); and a hard split of the budget between relevance and coverage is no better than the single weighted objective. On this subset the individual differences are mostly within noise, so the table shows direction rather than proof.
+
+\subsection{Cost}
+\label{sec:efficiency}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\textbf{Time per ScanQA question for \ours{}} (ms, median over 18 questions in 6 scenes). Scene-level work (vision 196, geometry and embedding 25.7, prefill of the visual prefix 1,268; 1,490 in total) is either shared by the 65.8 questions per scene of the split (amortized) or charged to a single question. Relevance + selection is the probe (37.7) plus weighted e-means and medoid emission. The answer prefill on $K$ tokens grows with $K$. Measured on an RTX 6000 Ada shared with other jobs (median utilization 99\%), so absolute values are upper bounds.}
+\label{tab:time}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Budget} & \textbf{Relevance + selection} & \textbf{Answer prefill} & \textbf{Total, amortized} & \textbf{Total, one question per scene} \\
+\midrule
+2\% (175) & 82 & 51 & 156 & 1{,}623 \\
+5\% (437) & 98 & 72 & 193 & 1{,}660 \\
+9\% (787) & 97 & 119 & 239 & 1{,}706 \\
+14\% (1{,}225) & 117 & 160 & 300 & 1{,}767 \\
+23\% (2{,}012) & 119 & 266 & 408 & 1{,}875 \\
+40\% (3{,}499) & 90 & 457 & 569 & 2{,}037 \\
+54\% (4{,}724) & 102 & 642 & 767 & 2{,}234 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:time} breaks down \ours{}'s inference time. Per question, relevance and selection cost 80--120\,ms and stay roughly flat in $K$, because e-means runs a fixed number of batched steps. The answer prefill grows linearly with $K$ and dominates from 23\% upward. The scene-level work, almost all of it the prefill of the visual prefix, costs 1.49\,s; shared by the 65.8 questions of a ScanQA scene it adds 23\,ms per question. With a single question per scene, the full prefill falls on that question, and \ours{}'s selection then costs as much as processing every token once. \ours{} is therefore designed for the multi-question setting of these benchmarks, in which a scene is asked many questions.
+
+% =====================================================================
+\section{Limitations}
+\label{sec:limits}
+
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Scope.} One model (LLaVA-OneVision-7B) and one frame-sampling scheme (12 uniform views); other VLMs are not evaluated.
+  \item \textbf{OpenEQA coverage and judge.} Our OpenEQA results cover the 1,079 ScanNet questions; the 557 HM3D questions are not yet evaluated (\TODO), so \ours{}'s OpenEQA, Avg.\ and Rel.\ entries are not on the same question set as the published ones. The judge is GPT-4o, as for the published scores, but the published runs do not state the model snapshot, and the original GPT-4 judge of OpenEQA is no longer available.
+  \item \textbf{Published baselines come from other runs.} The baseline rows of \cref{tab:published} are copied from \citet{bui2026cover}; they use the CoVeR code's camera intrinsic, while \ours{} uses the corrected one.
+  \item \textbf{Budgets.} The 2 and 5\% results are measured on 1,169 and 1,173 questions, since no published baseline reports them; the full splits cover 9--54\%.
+  \item \textbf{No higher ceiling in CIDEr.} At 23--54\% of the tokens, CoVeR's published CIDEr and ROUGE-L on ScanQA are higher than \ours{}'s.
+  \item \textbf{Compute.} \ours{} needs one prefill of the full visual prefix per scene and 80--120\,ms of relevance and selection per question; the prefill only pays off when a scene is asked many questions.
+  \item \textbf{Theory.} \Cref{lem:voxel} and \cref{prop:kv,prop:final,prop:budget,prop:medoid} are exact; the allocation law \eqref{eq:alloc} is asymptotic and heuristic at our $n/K$. Nothing links the distortion objective to answer accuracy except the experiments.
+  \item \textbf{Reproducibility.} The randomized PCA \citep{halko2011finding} in the joint embedding draws from the framework's global random generator. \ours{}'s selections therefore depend on what ran earlier in the process: re-running 252 question--budget pairs reproduced 224 answers exactly. Seeding the projection or using an exact eigendecomposition removes this, at the cost of re-running the evaluation.
+\end{itemize}
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+\ours{} treats visual-token selection for multi-view 3D question answering as question-weighted quantization: every token should be well represented by a kept one, and representation matters more where the question looks. The formulation spans pure coverage and pure relevance ranking and allocates tokens sub-linearly in relevance between them. Prefix key--value invariance makes the language model's own relevance affordable once a scene is cached, and weighted e-means with medoid emission solves the objective in tens of milliseconds without ever averaging features. With LLaVA-OneVision-7B, \ours{} has the highest ScanQA exact match among published token-reduction methods at every budget from 9 to 54\% of the tokens (tied at 40\%) and the highest SQA3D exact match at 9\%, and on the ScanNet episodes of OpenEQA its LLM-Match exceeds the published CoVeR score at every budget, by 5.2 points at 8\%. Its advantages are largest when tokens are scarcest; at large budgets it is on par in exact match, and its cost is one prefill per scene plus a short probe and clustering step per question.
+
+\bibliography{custom}
+\bibliographystyle{plainnat}
+
+% =====================================================================
+\appendix
+\newpage
+
+\section{Proofs}
+\label{app:proofs}
+
+\begin{lemma}[Depth dilution of an all-pixel patch point]
+\label{lem:dilution}
+Let $\Omega_i$ be the 196 pixels of patch $i$, $\Omega_i^+\subseteq\Omega_i$ those with depth, $\phi_i=|\Omega_i^+|/196$, and $p_i$ the mean back-projection over $\Omega_i^+$. The mean back-projection over all of $\Omega_i$ equals $\phi_ip_i+(1-\phi_i)\mathbf t_{v_i}$.
+\end{lemma}
+\begin{proof}
+A pixel $(u,w)$ maps to $\mathbf R_vD(u,w)\mathbf K^{-1}[u,w,1]^\top+\mathbf t_v$, which is $\mathbf t_v$ when $D=0$. So $\sum_{\Omega_i}X=|\Omega_i^+|\,p_i+(196-|\Omega_i^+|)\,\mathbf t_{v_i}$; divide by 196.
+\end{proof}
+
+\begin{proof}[Proof of \cref{prop:kv}]
+(a) Induction on $\ell$. At $\ell=0$, $h^{(0)}_t=e_t$. If $h^{(\ell)}_t$ depends only on $e_{1:t}$ for all $t$, then $K^{(\ell)}_t,V^{(\ell)}_t$ are position-wise functions of it (normalization, a linear map, RoPE at the fixed position $t$). The causal mask makes the attention output at $t$ a function of $Q_t$ and $\{K_j,V_j\}_{j\le t}$, and the MLP and residual are position-wise, so $h^{(\ell+1)}_t$ depends only on $e_{1:t}$. (b) In the full pass, attention row $t>s$ reads $\{K_j,V_j\}_{j\le t}$. Those with $j\le s$ equal the cached ones by (a); those with $s<j\le t$ are computed from the same inputs at the same positions in both runs. Induction over layers gives equal suffix states.
+\end{proof}
+
+\begin{proof}[Proof of \cref{prop:final}]
+For fixed $a_0$, the weighted mean minimizes the strictly convex $c\mapsto\sum_{a_0(i)=k}w_i\lVert z_i-c\rVert^2$, so $J(C,a_0)\le J(C^{\mathrm{ema}},a_0)$. For fixed $C$, nearest-centre assignment minimizes $J(C,\cdot)$, so $J(C,a)\le J(C,a_0)$.
+\end{proof}
+
+\begin{proof}[Proof of \cref{prop:budget}]
+There is at most one medoid per non-empty cluster, at most $K$ in total, and medoids of different clusters are different tokens. The top-up adds $K-|R|$ further tokens from the $n-|R|\ge K-|R|$ not yet chosen.
+\end{proof}
+
+\begin{proof}[Proof of \cref{prop:medoid}]
+Let $W_k=\sum_{a(i)=k}w_i$ and $D_k=\sum_{a(i)=k}w_i\lVert z_i-c_k\rVert^2$. A minimum is at most a weighted average, so $W_k\lVert c_k-m_k\rVert^2=W_k\min_{a(i)=k}\lVert z_i-c_k\rVert^2\le D_k$. If $c_k$ is the weighted mean, the parallel-axis identity gives $\sum_{a(i)=k}w_i\lVert z_i-m_k\rVert^2=D_k+W_k\lVert c_k-m_k\rVert^2\le2D_k$. For arbitrary $c_k$, $\lVert z-m\rVert^2\le2\lVert z-c\rVert^2+2\lVert c-m\rVert^2$ gives $\le4D_k$. Assigning each token to its \emph{nearest} element of $S$ costs no more than to its cluster's medoid, and top-up tokens only add candidates; summing over clusters bounds $\Jmed(S)$. Finally $J(C^\star)\le\Jmed(S^\star)$ because medoids are feasible centres.
+\end{proof}
+
+\paragraph{Allocation law \eqref{eq:alloc}.} With $J(\lambda)=c_d\int w\mu\lambda^{-2/d}$ and $\int\lambda=K$, stationarity of the Lagrangian gives $\tfrac2d c_d\,w\mu\,\lambda^{-1-2/d}=\text{const}$, i.e.\ $\lambda\propto(w\mu)^{d/(d+2)}$. The derivation is the standard heuristic one \citep{gersho1979asymptotically}; rigorous versions require $K\to\infty$ with $n/K\to\infty$ \citep{graf2000foundations}.
+
+\section{Hyperparameters}
+\label{app:hparams}
+
+\begin{table}[h]
+\centering
+\small
+\caption{\textbf{Hyperparameters}, fixed for every budget and dataset.}
+\label{tab:hparams}
+\begin{tabular}{@{}llp{7.2cm}@{}}
+\toprule
+\textbf{Symbol} & \textbf{Value} & \textbf{Role} \\
+\midrule
+valid-depth fraction & 0.5 & a patch with less valid depth is a hole (filled from its 4-neighbours) \\
+$r$, $\lambda$ & 64, 1 & PCA rank and weight of the appearance block in $z$ \\
+$\delta$ & 0.1\,m & voxel side of the coverage prior \\
+$L$, query rows & 20 (of 28), all suffix tokens & probe layer and rows averaged in \eqref{eq:r} \\
+$\eta$, $\sigma$, $k_{\mathrm{nn}}$ & 0.5, 0.5\,m, 32 & 3D smoothing of relevance \\
+$\rho$, $\gamma$ & 0.1, 1 & floor and exponent of the weight \\
+$T$, $\epsilon$ & 10, 0.1 & e-means epochs and final step fraction \\
+$B$, $\alpha_0$ & scaling laws of \citet{bessa2026emeans} & batch size and initial step \\
+revival & $\tau=0.1$, offset $0.25$ & dead-cluster threshold; child offset in RMS radii \\
+finalization & 1 weighted Lloyd step & \cref{prop:final} \\
+seed & 0 & e-means initialization and batches \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Additional results}
+\label{app:extra}
+
+\paragraph{Answering from the scene cache.} \Cref{prop:kv} also allows a different regime: answer each question from the full-context keys and values of the kept tokens only, without a second prefill. This is faster, because the answer needs no prefill of its own, but it is not more accurate: on the ScanQA subset at 9\%, \ours{} scores 29.00 in this regime against 29.85 with standard input pruning. We therefore keep standard input pruning.
+
+\paragraph{More views into the same budget.} With 24 views instead of 12 and the same 1,225-token budget, the question-agnostic part of \ours{} drops from 29.43 to 27.72 EM on the ScanQA subset; clustering did not turn the extra views into accuracy.
+
+\paragraph{Subsets versus full splits.} \ours{} scores lower on the full splits than on the subsets: at 9\%, 28.53 against 29.85 EM on ScanQA and 50.07 against 52.43 on SQA3D. Scores from \cref{tab:subset} should therefore not be compared with \cref{tab:published}.
+
+\section{Reproducibility}
+\label{app:repro}
+
+All accuracy numbers in this report are recomputed from per-question result files by one script, which also writes the tables and the curves in \cref{fig:curves}.
+\begin{lstlisting}
+# EMQ on the full ScanQA and SQA3D splits at 9/14/40/54% (resumable)
+./logs/run_full_emq.sh
+# EMQ on the subsets, e.g. ScanQA at 2/5/9%
+python scripts/emq_lab.py --budgets 175,437,787 --stride 4 --tag s6_lowbud --variants "wem:pool=full:fill=1"
+# OpenEQA, ScanNet episodes: download the 89 .sens, take the 12 views, answer
+./logs/run_openeqa_scannet_download.sh
+python scripts/openeqa_prepare.py
+./logs/run_openeqa_emq.sh
+# OpenEQA LLM-Match: official prompt, GPT-4o judge (key in .env), then summarize
+python scripts/openeqa_export.py
+./logs/run_openeqa_lmatch.sh
+# timing benchmark
+python scripts/bench_time.py --scenes 6 --qps 3
+# every table and curve in this report
+python scripts/paper_tables.py
+\end{lstlisting}
+
+\end{document}

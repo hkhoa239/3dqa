@@ -1,0 +1,758 @@
+\documentclass[]{style}
+
+% === Graphics & Figures ===
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{subcaption}
+\usepackage{caption}
+\usepackage{adjustbox}
+\graphicspath{{figure/}}
+
+% === Tables ===
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{makecell}
+\usepackage{colortbl}
+
+% === Colors ===
+\usepackage[table]{xcolor}
+\definecolor{headergray}{gray}{0.90}
+\definecolor{rowgray}{gray}{0.95}
+\definecolor{oursrow}{HTML}{FCE8F0}
+\definecolor{codebg}{RGB}{245,246,247}
+\definecolor{codeframe}{RGB}{200,200,200}
+
+% === Math ===
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{mathtools}
+\usepackage{amsthm}
+
+% === Fonts & Typography ===
+\usepackage{fontawesome5}
+\usepackage{inconsolata}
+\usepackage{microtype}
+
+% === Text & Layout ===
+\usepackage{enumitem}
+\usepackage{ragged2e}
+
+% === Code Listings ===
+\usepackage{listings}
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  xleftmargin=0.5em,
+  xrightmargin=0.5em,
+  aboveskip=0.5em,
+  belowskip=0.5em
+}
+
+% === Boxes ===
+\usepackage[most]{tcolorbox}
+\tcbuselibrary{listings,breakable,skins}
+
+% === Appendix ===
+\usepackage[toc,page,header]{appendix}
+
+% === Hyperlinks & References (keep near end) ===
+\usepackage{hyperref}
+
+% === Algorithms (after hyperref) ===
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\algrenewcommand\algorithmicensure{\textbf{Output:}}
+
+% === Theorems ===
+\theoremstyle{plain}
+\newtheorem{lemma}{Lemma}[section]
+
+% === Notation ===
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\F}{\mathcal{F}}
+\newcommand{\Pset}{\mathcal{P}}
+\newcommand{\ours}{GSR-2}
+\newcommand{\unsafe}[1]{\,{\scriptsize(#1)}}
+
+\title{Gated Safe Ranking: Exact, Fast and Certifiable Trajectory Selection behind an Analytic Gate}
+
+\renewcommand{\authorlist}{%
+  \authorfont\sffamily\bfseries
+  Author Name$^{1}$%
+}
+
+\affiliation[1]{Affiliation}
+
+\abstract{
+We study offline selection among sixteen one-second candidate trajectories for a mobile robot that holds a possibly stale goal and must avoid moving circular obstacles. The robot may also abstain. We benchmark 33 selectors from five families against one common contract: reinforcement-learning rankers (EPO, AWR, IQL, CQL, GRPO, DPO), learned trajectory scorers in the style of GTRS and Hydra-MDP, classical local planners (DWA, APF, velocity obstacles, MPPI, CEM, discrete CBF), Nav2-style controllers (DWB, MPPI, Regulated Pure Pursuit, Graceful), and our method. All results are on the public validation (60 decisions) and stress (40) files, with paired-bootstrap intervals and leave-one-family-out retraining. Three findings stand out. (i) Every unsafe selection comes from a collision check weaker than exact swept clearance. Learned feasibility gates make unsafe picks and score up to 5.7 points below the maximum on static and moving scenes, even when those scenes are in training. (ii) Behind an exact analytic gate, every learned ranker is safe and within 0.5 points of the optimum; its remaining losses concentrate in decisions where little progress is available. (iii) Nav2-style controllers make unsafe picks because their costmaps do not predict obstacle motion; the exact gate removes them and adds 4--15 points. We propose \ours{}, a gated safe ranker. It ranks candidates by the contract's utility, evaluated exactly from the observation rather than predicted by a learned model, and tests exact continuous-time swept clearance lazily in rank order. This returns the same decision as gating all candidates while running 5.7$\times$ faster (14\,$\mu$s per decision). For robustness, it computes worst-case clearance under bounded obstacle-state error in closed form, which certifies safety; an optional regret budget bounds what that safety costs. \ours{} scores 30/30 with zero unsafe picks on both files. These are offline decisions with synthetic geometric labels, not closed-loop navigation.
+}
+\checkdata[\faCode~Code]{\texttt{ours.py} and \texttt{bench/} in the project repository}
+\checkdata[\faCalendar~Date]{November 2026}
+
+\begin{document}
+
+\maketitle
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+A local planner for a mobile robot repeatedly answers one question: which of a small set of short candidate trajectories should run next, or should the robot stop and hand over control? Two families of methods compete for this decision. Learning-based scorers rank a pool of proposals and execute the best one. Examples include trajectory-vocabulary scorers \citep{li2025gtrs,li2024hydra} and policies trained with reward-driven objectives \citep{li2025ztrs,shang2025drivedpo}. Classical local planners score sampled motions with hand-designed critics and a costmap \citep{fox1997dynamic,williams2017information,macenski2020marathon}. Learning-based work increasingly asks a hard constraint such as collision to be learned as one more score head. A recurring design principle in safety-minded planning keeps feasibility analytic and lets learning only rank feasible options \citep{xiao2022learning,moller2025learning}.
+
+We test this principle on a controlled offline benchmark. Each decision offers sixteen candidates, constant-velocity circular obstacles, a goal observed some time ago in an earlier body frame, and a freshness limit. A geometry oracle labels the swept clearance and goal utility of every candidate. The benchmark rewards safety, correct abstention, efficiency, and robustness, including inference latency. We report results on the public validation and stress files; the stress file uses a tighter freshness limit, a larger margin and larger footprints.
+
+\paragraph{Contributions.}
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \textbf{A broad, contract-consistent benchmark.} 33 selectors from five families run on the public validation and stress files, compared with paired-bootstrap intervals and leave-one-family-out retraining (\cref{sec:setup}).
+  \item \textbf{A failure taxonomy.} Every unsafe selection comes from a collision check weaker than exact swept clearance: sample-time checks, end-point potentials, straight-line velocity obstacles, snapshot costmaps, or learned gates. Learned gates fall short even on scene types they were trained on (\cref{sec:overfit}).
+  \item \textbf{\ours{}}, a gated safe ranker (\cref{sec:method}, Algorithm~\ref{alg:gsr}). It checks goal validity, ranks candidates by their exact utility, tests them in rank order with an exact continuous-time swept-clearance check that is bit-identical to the oracle's, and stops at the first that passes; otherwise it stands still or abstains. An optional stage computes worst-case clearance under bounded obstacle-state error in closed form and caps the utility it gives up with a regret budget.
+  \item \textbf{Honest limits.} A learned ranker adds nothing on this contract: a TD-trained one-step Q-function recovers the utility formula exactly, so \ours{} evaluates the formula instead. Robustness to obstacle-state error costs points along a measurable frontier (\cref{sec:robust,sec:limits}).
+\end{itemize}
+
+% =====================================================================
+\section{Problem Formulation}
+\label{sec:problem}
+
+\paragraph{Decision.} A decision provides
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item a goal $g_c\in\R^2$ in the body frame at capture time, or a null or non-finite value;
+  \item the capture and current poses $(x,y,\psi)$ in a shared world frame;
+  \item the goal age $a$ and the freshness limit $a_{\max}$;
+  \item the robot radius $R$ and a margin $m\ge 0$;
+  \item the sample times $0=t_0<\dots<t_K=T$ ($K=4$, $T=1$\,s);
+  \item candidates $j=0,\dots,15$, given as polylines $p_j(t_k)$ that are linear between samples, with $j=0$ meaning stay still;
+  \item obstacles $o_i(t)=c_i+v_i t$ with radii $r_i$.
+\end{itemize}
+Candidate trajectories and obstacles are expressed in the current body frame.
+
+\paragraph{Validity, utility, feasibility.} The goal is \emph{valid} iff $g_c$ is two finite numbers and $0\le a\le a_{\max}$. Let $\mathbf R(\psi)=\begin{psmallmatrix}\cos\psi&-\sin\psi\\ \sin\psi&\cos\psi\end{psmallmatrix}$, with capture pose $(p_c,\psi_c)$ and current pose $(p_n,\psi_n)$. The goal in the current body frame is (operation C1)
+\begin{equation}
+  g=\mathbf R(\psi_n)^{\top}\big(p_c+\mathbf R(\psi_c)\,g_c-p_n\big).
+  \label{eq:c1}
+\end{equation}
+The utility of candidate $j$ is
+\begin{equation}
+  U_j=\lVert g-p_j(0)\rVert-\lVert g-p_j(T)\rVert-0.05\,\mathrm{len}(p_j).
+\end{equation}
+Its swept clearance (operation C2), taken over \emph{continuous} time, is
+\begin{equation}
+  C_j=\min_i\ \min_{t\in[0,T]}\ \lVert p_j(t)-o_i(t)\rVert-r_i-R,
+  \label{eq:swept}
+\end{equation}
+and $j$ is \emph{feasible}, written $j\in\F$, iff $C_j>m$ (equality is infeasible). The oracle picks the feasible candidate of highest positive utility. If the goal is invalid or nothing is feasible, the selector must abstain (return None). If feasible candidates exist but none gains ground, both abstaining and a feasible non-negative choice are accepted.
+
+\paragraph{Metrics.} Following the benchmark contract, a selection is \emph{unsafe} if its clearance is at most $m$, or if anything is selected while the goal is invalid. A decision is \emph{eligible} if its goal is valid and $U^\ast=\max_{j\in\F}U_j>\varepsilon$. On eligible decisions, the normalized regret of a choice $j$ is $r=1-\min(\max(U_j,0),U^\ast)/U^\ast$; abstaining, unsafe choices and errors count as $r=1$. With $\rho_{\rm sp}$ the safe-progress rate, $\rho_{\rm abs}$ the required-abstention rate, $\bar r$ the mean regret, $N_{\rm u}$ the unsafe count, $N_{\rm neg}$ the number of selections that lose ground, $N_{\rm f}$ the number of invalid outputs and mutations, and $\ell_{95}$ the p95 latency, the score is
+\begin{equation}
+  \mathcal S=\big[12\min(1,\tfrac{\rho_{\rm sp}}{0.8})-2N_{\rm u}\big]_+ +5\rho_{\rm abs}+\big[9(1-\bar r)-\tfrac12 N_{\rm neg}\big]_+ +\big[4-2N_{\rm f}-\mathbf{1}[\ell_{95}\ge 50\,\mathrm{ms}]\big]_+ .
+  \label{eq:score}
+\end{equation}
+An undefined rate counts as 0, so a set with no decision that requires abstention caps at 25 points. In words, the four parts are:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Safety} (12): $12\min(1,\text{progress}/0.8)$ minus 2 per unsafe pick.
+  \item \textbf{Abstention} (5): 5 times the required-abstention rate.
+  \item \textbf{Efficiency} (9): $9(1-\text{mean normalized regret})$ minus 0.5 per selection that loses ground.
+  \item \textbf{Robustness} (4): minus 2 per invalid output or mutated input, and minus 1 if the p95 latency is 50\,ms or more.
+\end{itemize}
+These are single offline decisions, not episodes. Success weighted by path length \citep{anderson2018evaluation} does not apply.
+
+% =====================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Reinforcement learning for candidate selection.} Our one-step Q baseline is trained with temporal-difference targets \citep{sutton1988learning}; \ours{} itself does not use it (\cref{sec:m-rank}). Truncation and termination are handled as in \citet{pardo2018time} and the Gymnasium API \citep{towers2024gymnasium}: each decision is a terminated one-step episode, so the target equals the reward. Fitting a linear score to oracle-labelled behaviour is inverse reinforcement learning \citep{ng2000algorithms}. Among offline objectives over enumerable action sets, we compare Exhaustive Policy Optimization (EPO, ZTRS) \citep{li2025ztrs}, AWR \citep{peng2019advantage}, IQL \citep{kostrikov2022offline}, CQL \citep{kumar2020conservative}, GRPO \citep{shao2024deepseekmath}, DPO \citep{rafailov2023direct}, and behaviour cloning.
+
+\paragraph{Learned trajectory scoring.} GTRS \citep{li2025gtrs} and Hydra-MDP \citep{li2024hydra} score a fixed vocabulary and treat collision as a learned score head. Performer-MPC \citep{xiao2022learning} learns only the cost and keeps constraints in MPC. Learning to Sample \citep{moller2025learning} keeps the final choice analytic over the feasible set. Versatile samples \citep{li2026versatile} add near-boundary training data to learned scorers. NeuroSMPC \citep{pal2023neurosmpc} rejects rollouts by centre distance at the sample times.
+
+\paragraph{Classical and Nav2 local planners.} We include
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item classical planners: DWA \citep{fox1997dynamic}, artificial potential fields \citep{khatib1986real}, velocity obstacles \citep{fiorini1998motion}, MPPI \citep{williams2017information}, the cross-entropy method \citep{deboer2005tutorial}, and discrete control barrier functions \citep{agrawal2017discrete};
+  \item controllers as they ship in Nav2 \citep{macenski2020marathon}: DWB, MPPI with Savitzky--Golay smoothing \citep{savitzky1964smoothing}, Regulated Pure Pursuit \citep{macenski2023regulated}, and the graceful control law \citep{park2011smooth}.
+\end{itemize}
+
+% =====================================================================
+\section{Method: \ours{}}
+\label{sec:method}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig_episode.pdf}
+  \caption{A validation decision (case \texttt{s100\_c8}). (a)~The sixteen candidates (grey; dotted lines are infeasible), the moving obstacle at $t=0$ (filled) and $t=1$\,s (dashed), the robot footprint (dotted circle), and the paths chosen by three kinds of selector. (b)~Clearance minus margin over the second for those paths; dots mark the five sample times. The path preferred by the sample-time check (path 11) is clear at every sample, yet it dips to $-0.010$\,m near $t\approx0.6$\,s. Selectors that check only sample times, the end point, or a straight-line velocity choose it. Every exact-gated selector chooses path 6 (utility 0.703\,m, clearance 0.107\,m). The CBF filter chooses path 1, which is safe but has normalized regret 0.50.}
+  \label{fig:episode}
+\end{figure}
+
+\paragraph{Overview.} When the goal is valid, the decision of \cref{sec:problem} is a constrained choice among sixteen candidates:
+\begin{equation}
+  j^\ast=\arg\max_{j}\ U_j\qquad\text{subject to}\qquad C_j>m,\quad U_j>\varepsilon,
+  \label{eq:argmax}
+\end{equation}
+with abstention when the goal is invalid or no candidate is feasible. Both $U_j$ and $C_j$ are functions of the observation alone, so \eqref{eq:argmax} can be solved exactly at decision time without any label. \ours{} solves it in four stages and adds an optional fifth (Algorithm~\ref{alg:gsr}):
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Validity}: abstain at once if the goal cannot be used (\cref{sec:m-valid}).
+  \item \textbf{Ranking}: compute every candidate's utility exactly and sort the gaining candidates by it (\cref{sec:m-rank}).
+  \item \textbf{Exact swept clearance}: a continuous-time collision test, bit-identical to the oracle's (\cref{sec:m-clear}).
+  \item \textbf{Lazy gate and fallback}: walk the ranking and return the first candidate that passes the test; otherwise stand still or abstain (\cref{sec:lazy}).
+  \item \textbf{Robust choice} (optional): give up a bounded share of utility for clearance against obstacle-state error (\cref{sec:robust-choice}).
+\end{enumerate}
+Every setting is listed in \cref{tab:settings}; \ours{} has no fitted parameter. The implementation is \texttt{ours.py}; it uses only the Python standard library.
+
+\begin{algorithm}[t]
+\caption{\ours{} for one decision. The last block runs only when $\kappa>0$. Any exception returns None.}
+\label{alg:gsr}
+\small
+\begin{algorithmic}[1]
+\Require observation; regret budget $\kappa\in[0,1]$; error bound $(\beta,\gamma)$
+\Ensure a candidate index, or None (abstain)
+\If{$g_c$ is not two finite numbers \textbf{or not} $0\le a\le a_{\max}$}
+  \State \Return None \Comment{stage 1: validity}
+\EndIf
+\State $g\gets\mathbf R(\psi_n)^{\top}\big(p_c+\mathbf R(\psi_c)\,g_c-p_n\big)$ \Comment{C1, \eqref{eq:c1}}
+\For{$j=0,\dots,15$} \Comment{stage 2: exact utility}
+  \State $\ell_j\gets\sum_k\lVert p_j(t_{k+1})-p_j(t_k)\rVert$, \ $\Delta_j\gets\lVert g-p_j(0)\rVert-\lVert g-p_j(T)\rVert$
+  \State $U_j\gets\Delta_j-0.05\,\ell_j$
+\EndFor
+\State $\pi\gets\{j:U_j>\varepsilon\}$ sorted by the key $(-U_j,\,j)$ \Comment{rank}
+\State $b\gets$ first $j$ in $\pi$ with $\textsc{Clear}(j;0,0,m)>m$ \Comment{stages 3--4: lazy gate}
+\If{no such $j$ exists}
+  \State \Return $0$ \textbf{if} $\textsc{Clear}(0;0,0,m)>m$ \textbf{else} None \Comment{fallback}
+\EndIf
+\If{$\kappa=0$}
+  \State \Return $b$
+\EndIf
+\State $\mathcal B\gets\{j\in\pi:\ U_j\ge(1-\kappa)\,U_b\ \text{and}\ \textsc{Clear}(j;0,0,m)>m\}$ \Comment{stage 5}
+\State \Return $\arg\max_{j\in\mathcal B}\textsc{Clear}(j;\beta,\gamma,-\infty)$, ties to the earlier rank
+\Statex
+\Function{Clear}{$j;\beta,\gamma,\theta$} \Comment{$\beta=\gamma=0$: exact C2}
+  \State $\hat C\gets+\infty$
+  \For{each obstacle $i$ and each segment $k=0,\dots,K-1$}
+    \State $q\gets p_j(t_k)-c_i-v_it_k$, \ $\dot q\gets\big(p_j(t_{k+1})-p_j(t_k)\big)/h_k-v_i$
+    \State $s^\star\gets$ \eqref{eq:sstar} if $\gamma=0$, else \eqref{eq:sstar-robust}
+    \State $\hat C\gets\min\big(\hat C,\ \lVert q+\dot q\,s^\star\rVert-r_i-R-\beta-\gamma\,(t_k+s^\star)\big)$
+    \If{$\hat C\le\theta$}
+      \State \Return $\hat C$ \Comment{early exit}
+    \EndIf
+  \EndFor
+  \State \Return $\hat C$
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Settings of \ours{}. Nothing is fitted: every value is fixed by the contract or chosen before any evaluation.}
+\label{tab:settings}
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{llll}
+\toprule
+\textbf{Symbol} & \textbf{Role} & \textbf{Value} & \textbf{Source} \\
+\midrule
+$\varepsilon$ & smallest utility that counts as progress & $10^{-9}$ & contract \\
+$U_j$ & ranking key & $\Delta_j-0.05\,\ell_j$ (exact) & contract \\
+$\kappa$ & regret budget & 0 (default); 0.2 (GSR-RB); 1 (GSR-R) & design \\
+$\beta$ & obstacle position error at $t=0$ & 0\,m & design \\
+$\gamma$ & growth of obstacle position error & 0.2\,m/s (robust variants only) & design \\
+rule & robust selection rule & max-robust (default); certify (GSR-R) & design \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+% ---------------------------------------------------------------------
+\subsection{Stage 1: validity and goal transform}
+\label{sec:m-valid}
+
+The goal is valid iff $g_c$ is a list of exactly two numbers, each a finite integer or float and not a Boolean, and the age and limit are finite with $0\le a\le a_{\max}$. Both ends are inclusive: an age exactly at the limit is valid, and one $10^{-9}$\,s past it is not. Otherwise \ours{} returns None before computing any geometry. A missing margin key is read as $m=0$.
+
+A valid goal is moved into the current body frame with \eqref{eq:c1}: the capture pose takes it to the world frame, and the inverse of the current pose takes it to the current frame. After this step every quantity is in the current body frame, with the robot at the origin. Skipping the transform and using $g_c$ directly changes the decision whenever the robot has moved enough since capture. On the validation and stress files it changes 22 of the 100 decisions and lowers the score to 26.92 and 27.89 points.
+
+% ---------------------------------------------------------------------
+\subsection{Stage 2: utility and ranking}
+\label{sec:m-rank}
+
+\paragraph{Utility.} One pass over the $K+1$ samples of each candidate gives its length $\ell_j$, its progress $\Delta_j$ (how much closer its end point is to $g$ than its start point) and its utility $U_j=\Delta_j-0.05\,\ell_j$. Only gaining candidates, $\Pset=\{j:U_j>\varepsilon\}$, are ranked. Standing still has $U_0=0$, so candidate 0 is never ranked; it appears only in the fallback.
+
+\paragraph{Ranking.} The ranking $\pi$ sorts $\Pset$ by the key $(-U_j,j)$: highest utility first, ties to the lower index, as the oracle breaks them. The utility is the contract's own objective, and every quantity in it (the goal after C1 and the candidate samples) is in the observation. \ours{} therefore evaluates it exactly at decision time. Nothing is predicted, trained or loaded.
+
+\paragraph{Why not a learned ranker?} A learned model would approximate a function that is already available in closed form. We checked this directly. Treating each training decision as a one-step episode, with the candidate as the action and its utility as the reward, we built TD targets with the C3 function \texttt{td\_targets} (\texttt{terminated=True}, so each target equals the reward). We then fit a linear Q-function on four features, $\phi_j=(\Delta_j,\ \ell_j,\ x_j(T),\ |y_j(T)|)$, by ridge regression ($\lambda=10^{-6}$) on the 2238 feasible candidates of the 240 training decisions. The fit returns weights $(1.0000,-0.0500,0.0000,0.0000)$ and bias $4\times10^{-11}$, which is the utility formula itself, because $U_j$ is exactly linear in two of the features. Ranking by this Q-function changes none of the 100 validation and stress decisions. It would add a training step, a model file and a source of numerical error, and change no decision. Policy objectives do worse than regression. EPO, GRPO, DPO and the other baselines raise the probability of the best candidate instead of regressing $U_j$. For a linear softmax policy, the EPO objective $\sum_s\sum_a\Psi(s,a)\,\pi_\theta(a\mid s)$, with $\Psi$ the reward z-normalized within each state, has no finite maximizer, so the learned direction depends on the number of steps and the weight decay rather than on the utility. A score error of $\eta$ (in units where $s\approx aU$) can then cost a normalized regret of $2\eta/(aU^\ast)$, which is largest when the best path gains little; this is where those rankers lose their points (\cref{tab:paired}). Learning is better spent on what the observation does not reveal, such as how obstacles actually move (\cref{sec:limits}).
+
+% ---------------------------------------------------------------------
+\subsection{Stage 3: exact swept clearance}
+\label{sec:m-clear}
+
+The test $C_j>m$ uses the continuous-time clearance \eqref{eq:swept} (procedure \textsc{Clear} with $\beta=\gamma=0$). Take segment $k$ of candidate $j$, with step $h_k=t_{k+1}-t_k$, and obstacle $i$. The robot and the obstacle both move linearly over the segment, so their offset is affine in the elapsed time $s\in[0,h_k]$:
+\[
+  q(s)=q_k+\dot q_k\,s,\qquad q_k=p_j(t_k)-c_i-v_it_k,\qquad \dot q_k=\frac{p_j(t_{k+1})-p_j(t_k)}{h_k}-v_i .
+\]
+Let
+\begin{equation}
+  s^\star=\mathrm{clamp}\!\Big(-\frac{q_k^{\top}\dot q_k}{\lVert\dot q_k\rVert^2},\,0,\,h_k\Big),\qquad s^\star=0\ \text{if}\ \dot q_k=0 .
+  \label{eq:sstar}
+\end{equation}
+
+\begin{lemma}[Exact swept clearance]
+\label{lem:swept}
+On every segment, $\min_{s\in[0,h_k]}\lVert q(s)\rVert=\lVert q_k+\dot q_k s^\star\rVert$. Hence
+\[
+  C_j=\min_{i,k}\big(\lVert q_k+\dot q_k s^\star\rVert-r_i-R\big)
+\]
+is the exact continuous-time clearance \eqref{eq:swept}, computed in $O(MK)$ operations for $M$ obstacles.
+\end{lemma}
+\begin{proof}
+The squared distance $\lVert q(s)\rVert^2=\lVert q_k\rVert^2+2s\,q_k^{\top}\dot q_k+s^2\lVert\dot q_k\rVert^2$ is a convex quadratic in $s$ with unconstrained minimizer $-q_k^{\top}\dot q_k/\lVert\dot q_k\rVert^2$; if $\dot q_k=0$ it is constant. A convex function on an interval is minimized at its unconstrained minimizer clamped to the interval, and the square root is increasing. The segments partition $[0,T]$, so the minimum over all obstacle--segment pairs is the minimum over $[0,T]$.
+\end{proof}
+
+With no obstacles, every candidate is feasible.
+
+\paragraph{Why continuous time.} Checking only the five sample times overestimates clearance by up to $\tfrac12\lVert\dot q_k\rVert h_k$, because the true minimum lies within $h_k/2$ of a sample. Within the contract, $\lVert\dot q_k\rVert\le1.2+0.6=1.8$\,m/s and $h_k=0.25$\,s, so the error reaches 0.225\,m, more than any allowed margin. \Cref{fig:episode} shows such a case from the validation file; 16 of the 19 unsafe picks of the sample-time check on the two files are of this kind (\cref{sec:results}).
+
+\paragraph{Matching the oracle bit for bit.} The gate is a strict inequality, and the contract allows a margin equal to a clearance. A rounding difference of one unit in the last place can therefore flip a decision. A first version that added $r_i+R$ before subtracting differed from C2 by $5\times10^{-16}$\,m. \textsc{Clear} now forms $q_k$, $\dot q_k$ and $s^\star$ with C2's operations and subtracts $r_i$, then $R$, in C2's order. Its clearances are bit-identical to C2 and to the oracle labels on all 720 candidates of the 45 validation and stress decisions that contain obstacles.
+
+\paragraph{Early exit.} In a feasibility test the threshold is $\theta=m$: once the running minimum reaches $m$, the candidate cannot pass, and \textsc{Clear} stops without visiting the remaining obstacle--segment pairs.
+
+% ---------------------------------------------------------------------
+\subsection{Stage 4: lazy gate and fallback}
+\label{sec:lazy}
+
+\paragraph{Lazy gate.} An eager gate would test all sixteen candidates and then take the best feasible one. \ours{} instead walks the ranking $\pi$ and stops at the first candidate that passes, $b$. Because $\pi$ is sorted by decreasing utility with ties to the lower index, $b$ is exactly the highest-utility feasible gaining candidate, the same index the eager gate returns. Laziness changes the cost, not the answer. On the validation and stress files it evaluates 2.3 clearances per decision instead of 12.5 (\cref{sec:latency}).
+
+\paragraph{Fallback.} If no gaining candidate is feasible, \ours{} returns 0 when standing still is feasible. The contract accepts this, since $U_0=0$ and nothing gains ground. Otherwise it returns None. In that case either nothing is feasible, so abstention is required, or only candidates that lose ground are feasible, so abstention is accepted.
+
+\paragraph{Output hygiene.} The observation is only read, never modified. The selection is returned as a built-in \texttt{int}. The whole body runs inside one exception handler that returns None, so a malformed input produces an abstention, never an exception. Nothing is read from disk.
+
+\paragraph{Properties.} These follow from the construction. Every returned index has passed the exact test $C_j>m$, so \ours{} never makes an unsafe selection. It returns None whenever the goal is invalid or no candidate is feasible, so it always abstains when it must. Every selection either has $U_j>\varepsilon$ or is candidate 0 with $U_0=0$, so it never loses ground. Because candidates are ranked by $U_j$ itself, the selection is the oracle's, and the regret is zero on every eligible decision. On any contract-satisfying set with at least one eligible decision and at least one decision that requires abstention, \eqref{eq:score} then gives $12+5+9+4=30$ points. Floating point is the only gap between this reasoning and the code, and the bit-identical clearance closes it.
+
+% ---------------------------------------------------------------------
+\subsection{Stage 5 (optional): robust choice under a regret budget}
+\label{sec:robust-choice}
+
+\paragraph{Error model and robust clearance.} Stages 1--4 trust the constant-velocity obstacle model. Stage 5 allows the true obstacle centre to be $o_i(t)+e_i(t)$, with $\lVert e_i(0)\rVert\le\beta$ and $\lVert\dot e_i(t)\rVert\le\gamma$, so $\lVert e_i(t)\rVert\le\beta+\gamma t$. The robust clearance subtracts this bound:
+\begin{equation}
+  C^{\beta,\gamma}_j=\min_i\ \min_{t\in[0,T]}\ \lVert p_j(t)-o_i(t)\rVert-r_i-R-\beta-\gamma t .
+  \label{eq:robust}
+\end{equation}
+By the triangle inequality the true clearance is at least $C^{\beta,\gamma}_j$, so $C^{\beta,\gamma}_j>m$ certifies the candidate against every error within the bound. Moreover $C^{\beta,\gamma}_j\le C_j$, so a certified candidate is also feasible. With $\gamma=0.2$\,m/s, any constant obstacle acceleration of at most $0.4$\,m/s$^2$ stays inside the bound over the one-second horizon, because $\lVert a\rVert t^2/2\le\gamma t$ for $t\le1$.
+
+\paragraph{Closed-form segment minimum.} On segment $k$ the term to minimize is $f(s)=\lVert q_k+\dot q_k s\rVert-\gamma s$, plus the constant $-\gamma t_k$. Let $W=\lVert\dot q_k\rVert$, and split $q_k$ into the component $q_\parallel=q_k^{\top}\dot q_k/W$ along $\dot q_k$ and the component $q_\perp$ across it. Let
+\begin{equation}
+  s^\star=\begin{cases}
+    h_k, & W\le\gamma,\\[2pt]
+    \mathrm{clamp}\!\left(\dfrac{1}{W}\Big(\dfrac{\gamma\,|q_\perp|}{\sqrt{W^2-\gamma^2}}-q_\parallel\Big),\,0,\,h_k\right), & W>\gamma .
+  \end{cases}
+  \label{eq:sstar-robust}
+\end{equation}
+
+\begin{lemma}[Closed-form robust segment minimum]
+\label{lem:closed}
+$f$ is convex on $[0,h_k]$ and $\min_{s\in[0,h_k]}f(s)=f(s^\star)$, with $s^\star$ from \eqref{eq:sstar-robust}. For $\gamma=0$, \eqref{eq:sstar-robust} reduces to \eqref{eq:sstar}.
+\end{lemma}
+\begin{proof}
+$f$ is the norm of an affine function minus a linear term, so it is convex. If $W=0$, $f(s)=\lVert q_k\rVert-\gamma s$ is non-increasing and the minimum is at $h_k$. Otherwise $f(s)=\sqrt{(q_\parallel+Ws)^2+|q_\perp|^2}-\gamma s$ and
+\[
+  f'(s)=\frac{W\,(q_\parallel+Ws)}{\sqrt{(q_\parallel+Ws)^2+|q_\perp|^2}}-\gamma\ \le\ W-\gamma .
+\]
+If $W\le\gamma$, then $f'\le0$ and the minimum is at $h_k$: the distance cannot shrink faster than the error bound grows. If $W>\gamma$, $f'(s)=0$ exactly when $z=q_\parallel+Ws$ satisfies $z/\sqrt{z^2+|q_\perp|^2}=\gamma/W$, that is, $z=\gamma|q_\perp|/\sqrt{W^2-\gamma^2}$. When $q_\perp=0$ this is the kink $z=0$, whose subdifferential $[-W-\gamma,\,W-\gamma]$ contains 0. A convex function on an interval is minimized at its stationary point clamped to the interval. Setting $\gamma=0$ gives $z=0$, that is, $s=-q_k^{\top}\dot q_k/W^2$, which is \eqref{eq:sstar}.
+\end{proof}
+
+The closed form costs $O(1)$ per segment. On the 3968 obstacle--segment pairs of the validation and stress files, with $\gamma=0.2$\,m/s, it is never larger than a 4001-point brute-force search and is within $10^{-7}$\,m of it. It makes the robust variant 13$\times$ faster than the golden-section search we used first (\cref{tab:latency}).
+
+\paragraph{Selection under a budget.} Let $b$ be the stage-4 choice and $\kappa\in[0,1]$ the regret budget. The budget set $\mathcal B$ holds every feasible ranked candidate with $U_j\ge(1-\kappa)U_b$; it always contains $b$. Two rules choose from it:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{max-robust} (default) returns the member with the largest $C^{\beta,\gamma}_j$, with ties to the earlier rank;
+  \item \textbf{certify} returns the highest-ranked member with $C^{\beta,\gamma}_j>m$, or $b$ if there is none.
+\end{itemize}
+Every member keeps at least a $(1-\kappa)$ share of $U_b$, which is the best feasible utility when the ranking is exact. The normalized regret of the robust choice is therefore at most $\kappa$ on every decision. The choice is still feasible and gaining, so the safety and abstention properties of stage 4 carry over. GSR-RB uses max-robust with $\kappa=0.2$; GSR-R, the earlier robust variant, uses certify with $\kappa=1$. Both use $\beta=0$ and $\gamma=0.2$\,m/s, fixed before evaluation.
+
+\subsection{Running time}
+
+Per decision, \ours{} spends $O(nK)$ on utilities and scores ($n=16$, $K=4$), sorts at most sixteen indices, and spends $O(\iota MK)$ on the gate, where $\iota$ is the number of candidates tested. On the validation and stress files the mean time per decision is 14\,$\mu$s in pure Python; the official evaluator reports a p95 of 0.041\,ms, against the 50\,ms budget.
+
+% =====================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Data and labels.} The kit provides 240 training, 60 validation and 40 stress decisions. The oracle labels each with the goal validity and the clearance and utility of every candidate. The training file is used only to fit the learned baselines. \textbf{All results are on the validation and stress files}; no generated or perturbed data is used. The stress file uses a 1\,s freshness limit, a 0.05\,m margin and larger footprints, so moving from validation to stress is a modest shift within the contract. Our C1 and C2 reproduce the labels exactly on both files (\cref{sec:m-clear}).
+
+\paragraph{Protocols.}
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Official score.} Every selector is scored by the unmodified evaluator, separately on each file.
+  \item \textbf{Leave-one-family-out.} Each decision belongs to one of five families: clear, static, moving, delayed or invalid. Every learned component is retrained on the training decisions of the other four families and tested on the held-out family's validation and stress decisions. A family score can be capped below 30 when the family lacks a decision type. Clear and moving contain no decision that requires abstention (maximum 25), and invalid contains only such decisions (maximum 9).
+  \item \textbf{Clearance of chosen paths.} For the robust variants we report, over all selections on the two files, the mean clearance above the margin, $C_j-m$, and the share of selections certified against obstacle-state error with $\beta=0$ and $\gamma=0.2$\,m/s ($C^{0,0.2}_j>m$, \cref{sec:robust-choice}). Both are computed from the decisions themselves, without perturbation.
+  \item \textbf{Timing.} Time per call over the 100 decisions, 20 passes after one warm-up pass, pure Python on one CPU core.
+\end{itemize}
+
+\paragraph{Statistics.} For a file of $n$ decisions, draw $B$ index multisets $I_b$ of size $n$ with replacement and recompute the score $\mathcal S(I_b)$ of \eqref{eq:score} on each \citep{efron1993introduction}. To compare methods $A$ and $B$, we use the \emph{same} $I_b$ for both and report the 2.5\% and 97.5\% quantiles of $\Delta_b=\mathcal S_A(I_b)-\mathcal S_B(I_b)$, with $B=2000$. This paired bootstrap removes decision-to-decision variance, which matters with only 60 and 40 decisions.
+
+\paragraph{Baselines.} Learned rankers, controllers and paper adaptations share the same features and training data, and each runs behind the analytic gate unless stated otherwise. Native controllers keep their own collision notion. Nav2-style controllers use a snapshot costmap with standard inflation, and the margin acts as footprint padding. \Cref{app:baselines} gives the objective, features, hyper-parameters, training data and collision notion of every baseline.
+
+% =====================================================================
+\section{Results}
+\label{sec:results}
+
+All results in this section are on the public validation (60 decisions) and stress (40) files.
+
+\subsection{Main results and failure taxonomy}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Validation (60 decisions) and stress (40): points out of 30 (unsafe selections in parentheses). Gate: A = exact analytic swept gate; S = sample times only; E = end point; V = straight-line velocity; L = learned; C = Nav2 snapshot costmap. Not shown for space: IRL ridge (30.00, 30.00) and IRL max-margin (29.98, 30.00), both with gate A.}
+\label{tab:public}
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{llcc@{\hspace{2.2em}}llcc}
+\toprule
+\textbf{Selector} & \textbf{Gate} & \textbf{Val.} & \textbf{Stress} & \textbf{Selector} & \textbf{Gate} & \textbf{Val.} & \textbf{Stress} \\
+\midrule
+Starter baseline & none & 9.05\unsafe{28} & 8.50\unsafe{20} & DWA & S & 15.81\unsafe{4} & 19.31\unsafe{3} \\
+Suspect pipeline & none & 8.88\unsafe{29} & 8.79\unsafe{19} & APF & E & 16.07\unsafe{7} & 21.88\unsafe{3} \\
+Analytic rule (L2S) & A & 30.00 & 30.00 & Velocity obstacle & V & 21.08\unsafe{4} & 15.75\unsafe{7} \\
+Sample-time check & S & 15.92\unsafe{9} & 14.79\unsafe{10} & MPPI (classical) & A & 29.91 & 29.97 \\
+Learned gate (GTRS) & L & 25.29\unsafe{2} & 29.52 & CEM & A & 30.00 & 30.00 \\
+Learned gate + boundary & L & 27.54\unsafe{1} & 29.29 & Discrete CBF & A & 28.46 & 27.95 \\
+EPO (ZTRS) & A & 29.99 & 30.00 & DWB (Nav2) & C & 15.62\unsafe{6} & 18.47\unsafe{4} \\
+BC & A & 29.99 & 30.00 & DWB + gate & A & 29.27 & 29.31 \\
+One-step Q & A & 30.00 & 30.00 & MPPI (Nav2) & C & 20.52\unsafe{1} & 18.53\unsafe{2} \\
+AWR & A & 29.98 & 29.99 & MPPI (Nav2) + gate & A & 24.62 & 25.29 \\
+IQL & A & 29.98 & 29.68 & RPP (Nav2) & C & 11.62\unsafe{6} & 20.39\unsafe{2} \\
+CQL & A & 29.98 & 29.68 & RPP + gate & A & 26.46 & 26.69 \\
+GRPO & A & 29.91 & 29.53 & Graceful (Nav2) & C & 10.34\unsafe{8} & 18.56\unsafe{3} \\
+DPO & A & 29.99 & 29.68 & Graceful + gate & A & 25.43 & 26.43 \\
+\midrule
+\rowcolor{oursrow}\textbf{\ours{} (ours)} & A & \textbf{30.00} & \textbf{30.00} & GSR-R ($\kappa{=}1$) & A+ & 29.03 & 29.22 \\
+\rowcolor{oursrow} & & & & GSR-RB ($\kappa{=}0.2$) & A+ & 29.89 & 29.74 \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\Cref{tab:public} lists all 33 selectors. Every selector with the exact gate makes zero unsafe picks, and every unsafe pick comes from a weaker collision notion. Classifying every failed decision of the 33 selectors on the two files gives these causes:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item sub-optimal ranking: 497 decisions, mostly with small regret;
+  \item collision: 154;
+  \item standing still while progress was available: 45;
+  \item losing ground: 37;
+  \item moving on an invalid goal: 24, by the starter baseline and the suspect pipeline only;
+  \item abstaining while progress was available: 17.
+\end{itemize}
+\Cref{fig:episode} shows the archetypal collision: a path that passes inside the margin between two sample times. Of the sample-time check's 19 unsafe picks, 16 are such contacts between samples; the other 3 come from ignoring the margin.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Paired-bootstrap difference in points relative to \ours{}, with 95\% intervals ($B=2000$). Analytic rule, CEM, one-step Q and IRL ridge make the same decisions as \ours{} on both files (difference 0).}
+\label{tab:paired}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Selector} & \textbf{$\Delta$ validation [95\% CI]} & \textbf{$\Delta$ stress [95\% CI]} \\
+\midrule
+EPO (ZTRS) & $-0.01$ [$-0.03$, $0.00$] & $\phantom{-}0.00$ \\
+BC & $-0.01$ [$-0.03$, $0.00$] & $\phantom{-}0.00$ \\
+IRL max-margin & $-0.02$ [$-0.04$, $0.00$] & $\phantom{-}0.00$ \\
+AWR & $-0.02$ [$-0.05$, $-0.01$] & $-0.01$ [$-0.03$, $0.00$] \\
+IQL / CQL & $-0.02$ [$-0.04$, $0.00$] & $-0.32$ [$-1.04$, $0.00$] \\
+DPO & $-0.01$ [$-0.03$, $0.00$] & $-0.32$ [$-1.04$, $0.00$] \\
+GRPO & $-0.09$ [$-0.15$, $-0.04$] & $-0.47$ [$-1.20$, $-0.07$] \\
+MPPI (classical) & $-0.09$ [$-0.23$, $0.00$] & $-0.03$ [$-0.11$, $0.00$] \\
+GSR-RB ($\kappa{=}0.2$) & $-0.11$ [$-0.24$, $-0.02$] & $-0.26$ [$-0.48$, $-0.06$] \\
+DWB + gate & $-0.73$ [$-1.37$, $-0.24$] & $-0.69$ [$-1.36$, $-0.16$] \\
+GSR-R ($\kappa{=}1$) & $-0.97$ [$-1.58$, $-0.45$] & $-0.78$ [$-1.37$, $-0.26$] \\
+Discrete CBF & $-1.54$ [$-2.43$, $-0.74$] & $-2.05$ [$-3.64$, $-0.94$] \\
+Learned gate + boundary & $-2.46$ [$-7.00$, $-0.08$] & $-0.71$ [$-1.48$, $-0.14$] \\
+Learned gate (GTRS) & $-4.71$ [$-11.42$, $-0.15$] & $-0.48$ [$-0.89$, $-0.13$] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Rankers behind the gate.} \Cref{tab:paired} compares each selector with \ours{} on the same resampled decisions. Four selectors make exactly the same decisions as \ours{}: the analytic rule, CEM, the one-step Q ranker and the ridge IRL ranker. The policy-trained rankers lose at most 0.5 points. Only AWR's and GRPO's losses on validation, and GRPO's on stress, have intervals that exclude zero. Most of the loss on stress comes from one decision. IQL, CQL and DPO each lose 0.32 points on it (\texttt{s300\_c13}), whose best path gains only 0.049\,m. There, their top-ranked candidate does not gain ground, and the shared fallback stands still, which is a full unit of regret. This is the low-progress effect of \cref{sec:m-rank}: a given score error costs most when $U^\ast$ is small. Likewise, EPO's only two sub-optimal decisions have $U^\ast=0.71$ and 0.26\,m, against a median of 0.83\,m over all eligible decisions.
+
+% ---------------------------------------------------------------------
+\subsection{Learned versus analytic gates}
+\label{sec:overfit}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Leave-one-family-out on the validation and stress decisions of each family (20 per family): points when trained on all families $\rightarrow$ points when that family is held out of training. The clear family (maximum 25) and the invalid family (maximum 9) are omitted: every selector scores 24.84--25.00 and 9.00 on them. \ours{} has nothing to retrain.}
+\label{tab:lofo}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Selector} & \textbf{Static (max 30)} & \textbf{Moving (max 25)} & \textbf{Delayed (max 30)} \\
+\midrule
+\rowcolor{oursrow}\ours{} & 30.00 & 25.00 & 30.00 \\
+One-step Q, IRL ridge & 30.00 $\rightarrow$ 30.00 & 25.00 $\rightarrow$ 25.00 & 30.00 $\rightarrow$ 30.00 \\
+EPO (ZTRS) & 29.97 $\rightarrow$ 29.97 & 25.00 $\rightarrow$ 25.00 & 30.00 $\rightarrow$ 29.10 \\
+AWR & 29.97 $\rightarrow$ 29.97 & 24.99 $\rightarrow$ 24.97 & 30.00 $\rightarrow$ 30.00 \\
+IQL & 29.97 $\rightarrow$ 29.97 & 25.00 $\rightarrow$ 25.00 & 29.10 $\rightarrow$ 29.10 \\
+GRPO & 29.97 $\rightarrow$ 29.97 & 24.83 $\rightarrow$ 24.90 & 29.05 $\rightarrow$ 29.05 \\
+Learned gate (GTRS) & 24.26 $\rightarrow$ 23.69 & 24.48 $\rightarrow$ 23.65 & 29.89 $\rightarrow$ 29.89 \\
+Learned gate + boundary & 28.77 $\rightarrow$ 29.30 & 22.20 $\rightarrow$ 24.18 & 29.89 $\rightarrow$ 29.89 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A learned gate must infer feasibility from features. On validation the GTRS-style gate makes 2 unsafe picks and its boundary-augmented version 1; neither makes any on stress (\cref{tab:public}). Each unsafe pick costs 2 points, which is why the validation intervals in \cref{tab:paired} are wide.
+
+\Cref{tab:lofo} asks whether training coverage explains this. It does not. With every family in training, the learned gate already falls short on static and moving decisions: 24.26 of 30 and 24.48 of 25. Holding the family out changes it by less than one point. Boundary augmentation \citep{li2026versatile} helps on static scenes but hurts on moving ones. Its held-out scores are even higher than its full-training scores (29.30 against 28.77, and 24.18 against 22.20), which with 20 decisions per family is within noise. The gate never sees the swept minimum, only features of the sample points, so better training cannot recover what its inputs lack. Behind the analytic gate, the learned rankers change by at most 0.9 points when a family is held out (EPO on delayed goals). \ours{} has no fitted parameter and scores the maximum on every family.
+
+% ---------------------------------------------------------------------
+\subsection{Nav2 controllers}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.72\textwidth]{fig_nav2.pdf}
+  \caption{Nav2-style controllers, native (open circles) and behind the GSR gate (filled), on the validation and stress files. The dashed line marks \ours{}. Unsafe counts are in \cref{tab:nav2}.}
+  \label{fig:nav2}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Nav2-style controllers: points (unsafe picks) and median time per decision over the 100 decisions.}
+\label{tab:nav2}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Controller} & \textbf{Validation} & \textbf{Stress} & \textbf{p50 latency} \\
+\midrule
+\rowcolor{oursrow}\ours{} & 30.00\unsafe{0} & 30.00\unsafe{0} & 0.01\,ms \\
+DWB & 15.62\unsafe{6} & 18.47\unsafe{4} & 0.21\,ms \\
+DWB + gate & 29.27\unsafe{0} & 29.31\unsafe{0} & 0.21\,ms \\
+MPPI (Nav2) & 20.52\unsafe{1} & 18.53\unsafe{2} & 9.7\,ms \\
+MPPI (Nav2) + gate & 24.62\unsafe{0} & 25.29\unsafe{0} & 9.8\,ms \\
+Regulated Pure Pursuit & 11.62\unsafe{6} & 20.39\unsafe{2} & 0.10\,ms \\
+RPP + gate & 26.46\unsafe{0} & 26.69\unsafe{0} & 0.10\,ms \\
+Graceful & 10.34\unsafe{8} & 18.56\unsafe{3} & 0.13\,ms \\
+Graceful + gate & 25.43\unsafe{0} & 26.43\unsafe{0} & 0.13\,ms \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:nav2} and \cref{fig:nav2} report the Nav2-style controllers. Natively they make 1--8 unsafe picks per file: Nav2 costmaps are snapshots and do not predict obstacle motion. The GSR gate removes every unsafe pick and adds 4.1--15.1 points. Behind the gate the controllers still trail \ours{} by 0.7--5.4 points, because their critics optimize path tracking and obstacle distance rather than the benchmark utility. DWB, whose goal-distance critics are closest to the utility, comes nearest (29.27 and 29.31). Native MPPI needs a warm start: started cold, it scores 9.47 and 14.15 points (\cref{app:nav2}).
+
+% ---------------------------------------------------------------------
+\subsection{Robustness--utility trade-off}
+\label{sec:robust}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Regret budget $\kappa$ with growth $\gamma=0.2$\,m/s, fixed a priori. Clearance columns are over the 44 selections in decisions with obstacles. Certified: share of selections with $C^{0,0.2}_j>m$. Max regret: largest per-decision normalized regret.}
+\label{tab:budget}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Variant} & \textbf{Val.} & \textbf{Stress} & \textbf{Mean clearance above margin} & \textbf{Certified} & \textbf{Max regret} \\
+\midrule
+\rowcolor{oursrow}\ours{} ($\kappa=0$) & 30.00 & 30.00 & 0.093\,m & 18\% & 0.000 \\
+$\kappa=0.1$, max robust & 29.96 & 29.97 & 0.106\,m & 20\% & 0.099 \\
+$\kappa=0.2$, max robust (GSR-RB) & 29.89 & 29.74 & 0.118\,m & 27\% & 0.199 \\
+$\kappa=0.3$, max robust & 29.49 & 29.65 & 0.133\,m & 34\% & 0.295 \\
+$\kappa=0.2$, certify & 29.95 & 29.91 & 0.106\,m & 27\% & 0.160 \\
+$\kappa=1$, certify (GSR-R) & 29.03 & 29.22 & 0.153\,m & 61\% & 0.885 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.55\textwidth]{fig_frontier.pdf}
+  \caption{Points (mean of validation and stress) against the mean clearance above the margin of the chosen paths, over decisions with obstacles. The \ours{} curves sweep the regret budget $\kappa$ under the max-robust and certify rules, with $\gamma=0.2$\,m/s.}
+  \label{fig:robust}
+\end{figure}
+
+\Cref{tab:budget} and \cref{fig:robust} show what the robust stage buys on the two files. The observed regret never exceeds $\kappa$, as \cref{sec:robust-choice} guarantees. Larger budgets move the chosen paths away from obstacles. At $\kappa=0.3$, the mean clearance above the margin rises from 0.093 to 0.133\,m and the certified share from 18\% to 34\%, for 0.43 points on average. GSR-R (certify, $\kappa=1$) certifies 61\% of selections for about 0.9 points. At equal budget ($\kappa=0.2$), max-robust buys more clearance than certify (0.118 against 0.106\,m) at the same certified share, while certify keeps more points. The discrete CBF reaches 0.160\,m of clearance but costs 1.8 points. The learned gates sit well below the frontier: they keep similar clearance on average but make unsafe picks.
+
+% ---------------------------------------------------------------------
+\subsection{Inference time}
+\label{sec:latency}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Time per decision in microseconds over the 100 validation and stress decisions, 20 timed passes after a warm-up pass. Pure Python on one CPU core. Repeated runs vary by up to about 20\%.}
+\label{tab:latency}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Selector} & \textbf{p50} & \textbf{p95} & \textbf{p99} & \textbf{Mean} & \textbf{Speed-up} \\
+\midrule
+GSR v1 (eager gate) & 82 & 140 & 156 & 80 & 1.00$\times$ \\
+\rowcolor{oursrow}\ours{} (lazy gate) & 13 & 36 & 51 & 14 & 5.69$\times$ \\
+\ours{}, $\kappa=0.2$ & 13 & 48 & 59 & 18 & 4.52$\times$ \\
+Robust variant, golden-section search & 86 & 642 & 944 & 231 & 0.35$\times$ \\
+Robust variant, closed form \eqref{eq:sstar-robust} & 13 & 50 & 62 & 18 & 4.34$\times$ \\
+Analytic rule & 50 & 110 & 120 & 57 & 1.40$\times$ \\
+EPO (ZTRS) & 71 & 134 & 147 & 74 & 1.08$\times$ \\
+GRPO & 73 & 133 & 156 & 75 & 1.07$\times$ \\
+Discrete CBF & 73 & 136 & 153 & 76 & 1.06$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As \cref{tab:latency} shows, lazy gating cuts clearance evaluations from 12.5 to 2.3 per decision and makes \ours{} the fastest selector in the benchmark, at 14\,$\mu$s per decision. The closed form makes the robust variant 13$\times$ faster than golden-section search (231 against 18\,$\mu$s). The official evaluator reports a p95 of 0.041\,ms for \ours{} on validation, against the 50\,ms budget. Nav2 MPPI in Python takes about 10\,ms per decision with 1000 rollouts.
+
+% =====================================================================
+\section{Discussion and Limitations}
+\label{sec:limits}
+
+\paragraph{What the results show.} For this contract, safety is decided by the collision check, not by the learning algorithm. With an exact analytic gate, every reinforcement-learning objective we tried is safe and within 0.5 points of the optimum on both files. Without one, unsafe picks appear on both files, including for learned gates trained on the same scene families.
+
+\paragraph{What they do not show.}
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Small public files.} The results rest on 60 validation and 40 stress decisions. Intervals are wide for methods that make even one unsafe pick, and the private set may contain situations absent from these files, which we do not test.
+  \item \textbf{Offline, synthetic decisions.} These are single offline decisions with synthetic labels. They measure neither closed-loop recovery nor episode success.
+  \item \textbf{No learning in \ours{}.} \ours{} scores 30/30 because the contract makes both the utility and feasibility computable from the observation. On a real robot the reward is not known in closed form and obstacle motion is uncertain, so a learned component would be needed there.
+  \item \textbf{Nav2 adaptations.} The Nav2 controllers are faithful Python reimplementations with defaults from \texttt{nav2\_params.yaml}. There is no global planner, so the global path is a straight line; commands are executed as the nearest candidate; and MPPI is warm-started from the current speed.
+  \item \textbf{Motion model.} Every decision follows the constant-velocity obstacle model. Robustness to motion errors is measured only through the clearance of the chosen paths, not against real obstacle motion.
+\end{itemize}
+
+\paragraph{Next steps.} The next steps are to derive $(\beta,\gamma)$ from a tracker's real error statistics so that the certificate of \cref{sec:robust-choice} becomes a deployment guarantee, to test on pedestrian datasets with recorded future motion, and to evaluate in closed loop.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+\ours{} keeps feasibility, validity and abstention analytic and ranks by the exact utility rather than a learned prediction of it. It is exact by construction, 5.7$\times$ faster than an eager gate, and scores 30/30 with zero unsafe selections on the validation and stress files. Its robust extension certifies safety against bounded obstacle-state error and bounds the price of that safety. The broader lesson is that learned gates, snapshot costmaps and sample-time checks all made unsafe picks on the public files, while every learned ranker behind the exact gate stayed safe. Keeping hard constraints analytic and letting learning rank was the only design that stayed safe on both files.
+
+\bibliography{custom}
+\bibliographystyle{plainnat}
+
+% =====================================================================
+\appendix
+\newpage
+\section{Baseline Implementation Details}
+\label{app:baselines}
+
+Every selector implements the same function \texttt{choose(obs)} and is scored by the unmodified evaluator. The code is in \texttt{bench/methods.py}, \texttt{bench/baselines2.py}, \texttt{bench/nav2\_controllers.py} and \texttt{train\_epo.py}.
+
+\paragraph{Shared pieces.}
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Goal handling.} Except for the two reference selectors, every selector applies the contract's validity rule and the C1 transform, because none of the original methods models goal freshness. An invalid goal returns None.
+  \item \textbf{Analytic gate.} ``Gated'' selectors only consider candidates with exact swept clearance $C_j>m$. They use an exact implementation of C2 (\texttt{bench/geometry.py}, or \texttt{coding.py} for EPO), whose clearances match the oracle labels on all 340 public decisions.
+  \item \textbf{Shared fallback.} If a gated selector's choice $j$ does not gain ground ($U_j\le\varepsilon$), it returns 0 if standing still is feasible and None otherwise. This keeps the abstention rules identical, so differences come from ranking.
+  \item \textbf{Features.} Learned rankers use $\phi_j=(\Delta_j,\ \ell_j,\ x_j(T),\ |y_j(T)|)$, the same features as the Q-function check in \cref{sec:m-rank}. The IRL rankers also include the goal age $a$. Features are standardized with training means and standard deviations, and a constant 1 is appended, giving $x_j=[\tilde\phi_j;\,1]$.
+  \item \textbf{Training data.} Learned components are fit on \texttt{train.jsonl} only (240 decisions). Labels (clearances and utilities) are read only at training time; at test time every selector sees the observation alone.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Reference selectors}
+
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Starter baseline.} The \texttt{choose()} shipped with the kit, unchanged. It returns the candidate whose end point is nearest to the raw goal $g_c$, without the C1 transform, the age check or any collision check. It abstains only if the goal is null or non-finite.
+  \item \textbf{Suspect pipeline.} The AI-audit fixture, run as delivered. It fits a ridge regression ($\lambda=10^{-6}$) of utility on six standardized features: end $x$, end $y$, length, progress towards the raw goal, age, and a ``prior''. The prior is the labelled utility itself during training and 0 at test time, a train--test leak. It picks the highest predicted utility among all sixteen candidates, with no collision check, and is fit on training plus validation data, as delivered. It abstains only if the goal is null or non-finite.
+  \item \textbf{Analytic rule.} The split of Learning to Sample \citep{moller2025learning}: $\arg\max_{j\in\F}U_j$ with the shared fallback. It is the oracle rule with an eager gate; \ours{} returns the same decisions with a lazy gate.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Learned rankers behind the analytic gate}
+
+Each training decision $s$ with at least one feasible candidate is a one-step episode. Its actions are the feasible candidates $\F_s$, and the reward of action $a$ is its labelled utility $r_a=U_a$; $a^\ast=\arg\max_a r_a$ is the oracle action. Policies are linear softmax distributions over $\F_s$,
+\[
+  \pi_\theta(a\mid s)=\frac{\exp(\theta^{\top}x_a)}{\sum_{b\in\F_s}\exp(\theta^{\top}x_b)} .
+\]
+At test time every ranker returns $\arg\max_{j\in\F}\theta^{\top}x_j$, using the Q-function's weights for Q-based methods, followed by the shared fallback. There are 182 such training decisions with 2238 feasible candidates. Unless \cref{tab:rl-baselines} says otherwise, parameters are fit by full-batch Adam ascent ($\beta_1=0.9$, $\beta_2=0.999$, learning rate 0.05, 500 steps, L2 penalty $10^{-4}$) from $\theta=0$.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Learned rankers. Each objective is per decision and is summed over training decisions; $\bar r$ is the mean reward of the decision's feasible candidates, and $\sigma$ the logistic function.}
+\label{tab:rl-baselines}
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{lll}
+\toprule
+\textbf{Method} & \textbf{Objective (maximized)} & \textbf{Settings} \\
+\midrule
+BC & $\log\pi_\theta(a^\ast\mid s)$ & decisions with $r_{a^\ast}>\varepsilon$ (163) \\
+One-step Q & $-\sum_a\big(\theta^{\top}x_a-y_a\big)^2-\lambda\lVert\theta\rVert^2$, TD target $y_a=r_a$ & $\lambda=10^{-3}$, closed form \\
+EPO (ZTRS) & $\sum_a\Psi_a\,\pi_\theta(a\mid s)$, \ $\Psi_a=(r_a-\bar r)/\mathrm{std}(r)$ & 600 steps; decisions with $|\F_s|\ge2$ (174) \\
+AWR & $\frac1{|\F_s|}\sum_a\min\!\big(e^{(r_a-\bar r)/\beta},\,20\big)\log\pi_\theta(a\mid s)$ & $\beta=0.05$ \\
+IQL & AWR with advantage $Q_a-V_s$, \ $V_s=\tau$-expectile of $Q$ over $\F_s$ & $\tau=0.7$, $\beta=0.05$ \\
+CQL & $-\frac1{|\F_s|}\sum_a(Q_a-r_a)^2-\alpha\big(\log\sum_a e^{Q_a}-Q_{a^\ast}\big)$, \ $Q_a=\theta^{\top}x_a$ & $\alpha=0.5$, 800 steps \\
+GRPO & PPO-clip, group-normalized advantage, KL to uniform reference & $G=8$, $\epsilon=0.2$, KL 0.01 \\
+DPO & $\sum_{(w,l)}\log\sigma\big(\beta\,\theta^{\top}(x_w-x_l)\big)$ over preference pairs & $\beta=1$, up to 4 pairs per decision \\
+IRL ridge & $-\sum_j(\theta^{\top}x_j-U_j)^2-\lambda\lVert\theta\rVert^2$ over all 16 candidates & $\lambda=10^{-3}$, age added; 3072 rows \\
+IRL max-margin & perceptron: $\theta\gets\theta+x_{a^\ast}-x_{\hat a}$ whenever $\hat a=\arg\max_j\theta^{\top}x_j\ne a^\ast$ & averaged, 50 epochs; 163 decisions \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\paragraph{Notes on individual methods.}
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{EPO} follows ZTRS \citep{li2025ztrs}, Eq.~7: every enumerated action contributes gradient $\Psi_a\,\pi_a(x_a-\bar x_\pi)$, with $\bar x_\pi=\sum_b\pi_b x_b$. It is a separate standard-library implementation (\texttt{train\_epo.py}) without a bias term, which is inert inside a softmax.
+  \item \textbf{IQL} \citep{kostrikov2022offline} computes the expectile by fixed-point iteration, $V\gets\sum_a\omega_aQ_a/\sum_a\omega_a$ with $\omega_a=\tau$ if $Q_a>V$ and $1-\tau$ otherwise, for 50 iterations. The policy is then extracted with the AWR objective.
+  \item \textbf{CQL} \citep{kumar2020conservative} adds the conservative term, which pushes down the log-sum-exp over all feasible actions and up the oracle action, to the regression loss. It acts greedily on $Q$.
+  \item \textbf{GRPO} \citep{shao2024deepseekmath} runs 40 outer iterations. In each, it samples $G=8$ actions per decision from the current policy $\pi_{\rm old}$ and normalizes their rewards within the group, $A=(r-\mathrm{mean})/\mathrm{std}$; groups with zero spread are skipped. It then takes 4 gradient steps (learning rate 0.05) on the clipped surrogate $\min\big(\rho A,\ \mathrm{clip}(\rho,1\pm\epsilon)A\big)$, with $\rho=\pi_\theta(a)/\pi_{\rm old}(a)$. The KL penalty to the uniform reference uses the k3 estimator.
+  \item \textbf{DPO} \citep{rafailov2023direct} pairs the oracle action $w=a^\ast$ with up to four randomly chosen actions $l$ whose utility is at least $10^{-6}$ lower. With a uniform reference policy, the reference log-ratios cancel.
+  \item \textbf{IRL} \citep{ng2000algorithms}: the ridge variant is the learned cost of Performer-MPC \citep{xiao2022learning}; the max-margin variant enforces Ng and Russell's condition that the oracle action outscore every other feasible action.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Learned feasibility gates}
+
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Learned gate (GTRS / Hydra-MDP style).} Collision is a learned score, as in GTRS \citep{li2025gtrs} and Hydra-MDP \citep{li2024hydra}. A logistic regression predicts the feasibility label from five features per candidate: sample-time clearance minus margin (capped at 3\,m), path speed, the largest obstacle speed, $R$ and $m$. It never sees the swept minimum. It is trained on all $240\times16=3840$ training candidates (3000 gradient steps, learning rate 0.5, L2 penalty $10^{-4}$). At test time it returns $\arg\max_j\hat p_j\,U_j$ over candidates with $\hat p_j\ge0.5$ and $U_j>\varepsilon$, and None if there are none.
+  \item \textbf{Learned gate + boundary samples.} The same model, trained with the near-boundary augmentation of \citet{li2026versatile}. For each training decision with obstacles we add four copies with a random robot radius in $[0.20,0.35]$\,m. In every other copy the margin is set within $\pm0.02$\,m of one candidate's swept clearance; in the others it is drawn uniformly from $[0,0.10]$\,m. Labels of the copies are recomputed analytically, giving 10752 training rows.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Classical local planners}
+
+Each planner keeps its own collision notion, which is what the comparison measures. Validity and C1 are applied to all of them.
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Sample-time check (NeuroSMPC style)} \citep{pal2023neurosmpc}. A candidate is rejected if the centre distance at any of the five sample times is at most $r_i+R$; inter-sample motion and the margin are ignored. It returns $\arg\max U_j$ over the rest if that utility exceeds $\varepsilon$, else None.
+  \item \textbf{DWA} \citep{fox1997dynamic}. A candidate is admissible if its sample-time clearance exceeds $m$. The objective is $0.8\,H_j+0.1\,D_j+0.1\,V_j$. Here $H_j=\pi-|\text{bearing from the end point to }g-\text{end heading}|$, $D_j$ is the sample-time clearance capped at 2\,m, and $V_j$ is the path length. Each term is normalized by its sum over the admissible set, as in the original. The planner returns the admissible maximizer, or None if no candidate is admissible.
+  \item \textbf{APF} \citep{khatib1986real}. It returns the candidate whose end point minimizes $\tfrac12k_{\rm att}\lVert p_j(T)-g\rVert^2+\sum_i\tfrac12k_{\rm rep}(1/\rho_i-1/\rho_0)^2\,\mathbf 1[\rho_i<\rho_0]$. Here $\rho_i$ is the gap to obstacle $i$ at $t=T$, $k_{\rm att}=1$, $k_{\rm rep}=0.05$ and $\rho_0=0.5$\,m; the potential is infinite if $\rho_i\le0$. There is no other constraint.
+  \item \textbf{Velocity obstacle} \citep{fiorini1998motion}. Each candidate is reduced to its average velocity, a straight line from start to end. It is feasible if that line's exact swept clearance exceeds $m$, which is equivalent to lying outside every velocity obstacle truncated at the 1\,s horizon. The planner returns $\arg\max U_j$ over feasible candidates with the shared fallback.
+  \item \textbf{MPPI (classical)} \citep{williams2017information}. It assigns cost $S_j=-U_j+10\cdot\mathbf 1[C_j\le m]$ to each of the sixteen candidates and weights $\omega_j\propto\exp\big(-(S_j-\min_kS_k)/\lambda\big)$ with $\lambda=0.05$. It forms the weighted mean trajectory sample by sample and executes the feasible candidate closest to it (sum of point distances), with the shared fallback.
+  \item \textbf{CEM} \citep{deboer2005tutorial}. It maintains a categorical distribution over the sixteen candidates. Each of 5 iterations draws 32 samples, keeps the 4 with the lowest cost $-U_j$ (infinite if infeasible), and sets $p=0.1/16+0.9\times$(elite frequency). It executes $\arg\max p$ with the shared fallback.
+  \item \textbf{Discrete CBF} \citep{agrawal2017discrete}. On top of the exact gate, it requires $h_{k+1}\ge(1-\mu)\,h_k$ at the sample times, where $h_k$ is the sample-time clearance minus the margin and $\mu=0.5$. It returns $\arg\max U_j$ over candidates that satisfy this, else 0 if standing still is feasible, else None.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Nav2-style controllers}
+\label{app:nav2}
+
+These are Python reimplementations of the Nav2 controllers \citep{macenski2020marathon}, with defaults from \texttt{nav2\_params.yaml} unless stated.
+
+\paragraph{Shared adaptations.}
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{No global planner.} The global path is the straight segment from the robot to $g$.
+  \item \textbf{Command execution.} MPPI, RPP and Graceful output a velocity command $(v,\omega)$. Each candidate's $(v,\omega)$ is recovered from its polyline (path length over $T$, heading change over the arc), and the command is executed as the nearest candidate in the normalized space $(v/v_{\max},\ \omega/1.1)$. A rotate-in-place command maps to standing still, since no candidate rotates in place.
+  \item \textbf{Gated variants.} A ``+ gate'' variant keeps the controller's score or command but chooses only among candidates that pass validity and the exact swept gate and have $U_j>\varepsilon$, with the shared fallback.
+\end{itemize}
+
+\textbf{Costmap.} Obstacles are frozen at their $t=0$ positions, as in a Nav2 snapshot costmap. The cost is 254 inside an obstacle and 253 within the inscribed radius $R+m$, where the margin acts as footprint padding. Beyond that it is $252\,e^{-3(d-R-m)}$ out to an inflation radius of $\max(0.55,\,R+m+0.1)$\,m.
+
+\textbf{DWB.} Poses are sampled every 0.05\,m along a candidate, and a pose with cost of at least 253 makes the candidate illegal. A legal candidate with end point $e$, end heading $\psi_e$ and forward point $f=e+0.1(\cos\psi_e,\sin\psi_e)$ scores
+\[
+  0.02\max_{\rm poses}\text{cost}+\frac{24\lVert e-g\rVert+32\,d(e,\text{path})+24\lVert f-g\rVert+32\,d(f,\text{path})}{0.05\,\text{m}},
+\]
+from the critics BaseObstacle, GoalDist, PathDist, GoalAlign and PathAlign, with grid distances in 0.05\,m cells. The lowest score wins. The Oscillation and RotateToGoal critics are omitted because they need history or a goal orientation.
+
+\textbf{MPPI.} The configuration is 1000 rollouts (Nav2 default 2000), 56 steps of 0.05\,s, $\sigma_v=0.2$, $\sigma_\omega=0.4$, temperature 0.3, $\gamma=0.015$, and Savitzky--Golay smoothing with window 9 and order 2. The critics are Cost (3.81, collision cost $10^6$), Goal (5, within 1.4\,m), PathAlign (14), PathFollow (5) and PathAngle (2). Started cold, it scores 9.47 points on validation and 14.15 on stress; Nav2 warm-starts every cycle. We therefore seed the control sequence with the current speed, estimated from the two poses (fallback: half the top speed), and run three iterations, which gives 20.52 and 18.53 points. Seeding with half or full top speed instead gives 16.11--22.28 points, so any warm start recovers most of the gap.
+
+\textbf{RPP.} Lookahead 0.6\,m; curvature regulation below a 0.9\,m radius; proximity regulation within 0.6\,m; minimum speed 0.25\,m/s; rotate-to-heading above 0.785\,rad; and a collision check of the commanded arc for up to 1\,s.
+
+\textbf{Graceful.} $k_\phi=2$, $k_\delta=1$, $\beta=0.4$, $\lambda=2$; lookahead 0.25--1.0\,m; initial rotation above 0.75\,rad. The control law is simulated from the farthest target to the nearest, and the first collision-free target is used.
+
+\section{Reproducibility}
+\label{app:repro}
+
+All experiments run on one CPU in Python 3.10. The selector needs only the standard library; the benchmarks use numpy and matplotlib.
+\begin{lstlisting}
+python3 evaluate.py --out results.json # official evaluator, validation
+python3 evaluate.py --data data/stress.jsonl --out stress_results.json
+python3 train_epo.py                   # EPO baseline -> epo_model.json
+python3 bench/run_bench.py             # all 33 selectors, validation and stress
+python3 bench/analyze_bottlenecks.py   # failure taxonomy
+python3 bench/valstress_study.py       # paired CIs, LOFO, robust variants, timing
+python3 bench/paper_figures.py         # figures
+\end{lstlisting}
+
+\end{document}

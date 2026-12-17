@@ -1,11 +1,12 @@
-# data, weights, results and environments stay local (data: private HF dataset hk239/3dqa)
-data/
-model/
-results/
-.venv*/
-.uv-cache/
-.hf_stage/
-.env
+# data, weights, results and environments stay local (data: private HF dataset hk239/3dqa).
+# Anchored to the repository root: an unanchored "model/" would also ignore LLaVA-NeXT/llava/model/.
+/data/
+/model/
+/results/
+/.venv*/
+/.uv-cache/
+/.hf_stage/
+/.env
 *.log
 *.jsonl
 __pycache__/
